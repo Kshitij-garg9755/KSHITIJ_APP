@@ -1506,7 +1506,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                          OR (b.blocker_id = u.id AND b.blocked_id = ?)
                   )
                   AND (? = '' OR u.full_name LIKE ? OR u.username LIKE ?)
-                ORDER BY u.full_name COLLATE NOCASE
+                ORDER BY lower(u.full_name)
                 LIMIT ?
                 """,
                 (
@@ -2778,7 +2778,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                       WHERE (b.blocker_id = ? AND b.blocked_id = u.id)
                          OR (b.blocker_id = u.id AND b.blocked_id = ?)
                   )
-                ORDER BY u.full_name COLLATE NOCASE LIMIT 500
+                ORDER BY lower(u.full_name) LIMIT 500
                 """,
                 (online_since, user["id"], user["id"], user["id"], user["id"], user["id"], user["id"]),
             ).fetchall()
