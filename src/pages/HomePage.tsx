@@ -100,9 +100,12 @@ export function HomePage() {
 
   async function toggleFollow(person: SocialUser) {
     try {
-      if (person.is_following) await socialApi.unfollowUser(person.id);
-      else await socialApi.followUser(person.id);
-      setPeople((current) => current.map((item) => item.id === person.id ? { ...item, is_following: !person.is_following } : item));
+      const result = person.is_following || person.follow_requested
+        ? await socialApi.unfollowUser(person.id)
+        : await socialApi.followUser(person.id);
+      setPeople((current) => current.map((item) => item.id === person.id
+        ? { ...item, is_following: result.following, follow_requested: result.requested }
+        : item));
       setRefreshKey((key) => key + 1);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not update follow status.");
@@ -262,7 +265,7 @@ export function HomePage() {
                   <div key={person.id} className="flex items-center gap-2">
                     <Link to={`/profile/${encodeURIComponent(person.username)}`}><ProfileAvatar name={person.full_name} avatarUrl={person.avatar_url} size="sm" /></Link>
                     <Link to={`/profile/${encodeURIComponent(person.username)}`} className="min-w-0 flex-1 truncate text-xs font-bold">{person.full_name}</Link>
-                    <button onClick={() => void toggleFollow(person)} className="text-[11px] font-bold text-primary">Follow</button>
+                    <button onClick={() => void toggleFollow(person)} aria-pressed={person.is_following || person.follow_requested} className="text-[11px] font-bold text-primary">{person.is_following ? "Following" : person.follow_requested ? "Requested" : "Follow"}</button>
                   </div>
                 ))}
                 {suggestionsError && <p role="alert" className="text-xs text-red-500">{suggestionsError}</p>}

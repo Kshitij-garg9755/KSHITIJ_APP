@@ -21,6 +21,9 @@ export function MessengerPage() {
   const [deleteTarget, setDeleteTarget] = useState<{ messageId: number; scope: "me" | "everyone" } | null>(null);
   const [deletingMessage, setDeletingMessage] = useState(false);
   const [deleteMessageError, setDeleteMessageError] = useState("");
+  const [deleteConversationOpen, setDeleteConversationOpen] = useState(false);
+  const [deletingConversation, setDeletingConversation] = useState(false);
+  const [deleteConversationError, setDeleteConversationError] = useState("");
   const [search, setSearch] = useState("");
   const [loadingUsers, setLoadingUsers] = useState(true);
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -92,6 +95,8 @@ export function MessengerPage() {
     setOpenMessageMenu(null);
     setDeleteTarget(null);
     setDeleteMessageError("");
+    setDeleteConversationOpen(false);
+    setDeleteConversationError("");
     if (selectedId === null) {
       setMessages([]);
       setLoadingMessages(false);
@@ -190,6 +195,22 @@ export function MessengerPage() {
     }
   }
 
+  async function deleteConversation() {
+    if (!selectedId || deletingConversation) return;
+    setDeletingConversation(true);
+    setDeleteConversationError("");
+    try {
+      const result = await socialApi.deleteConversationForMe(selectedId);
+      if (!result.deleted) throw new Error("Conversation could not be deleted.");
+      setMessages([]);
+      setDeleteConversationOpen(false);
+    } catch (requestError) {
+      setDeleteConversationError(requestError instanceof Error ? requestError.message : "Conversation could not be deleted.");
+    } finally {
+      setDeletingConversation(false);
+    }
+  }
+
   return (
     <>
     <div className="h-[calc(100dvh-68px)] md:h-screen md:p-4">
@@ -281,6 +302,18 @@ export function MessengerPage() {
                 <Link to={`/profile/${encodeURIComponent(selectedUser.username)}`} className="ml-auto hidden items-center gap-1 rounded-full border border-line/[0.08] bg-canvas/60 px-3 py-2 text-xs font-bold text-muted transition hover:border-primary/20 hover:text-primary sm:flex">
                   View profile <ChevronRight size={14} />
                 </Link>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteConversationError("");
+                    setDeleteConversationOpen(true);
+                  }}
+                  aria-label={`Delete conversation with ${selectedUser.full_name} for me`}
+                  title="Delete conversation for me"
+                  className="ml-auto grid h-10 w-10 shrink-0 place-items-center rounded-xl text-muted transition hover:bg-red-500/10 hover:text-red-500 sm:ml-2"
+                >
+                  <Trash2 size={17} />
+                </button>
               </header>
               <div className="relative flex-1 overflow-y-auto px-3 py-5 sm:px-5 md:px-7">
                 <div aria-hidden="true" className="pointer-events-none absolute -top-20 left-1/2 h-52 w-[min(80%,520px)] -translate-x-1/2 rounded-full bg-primary/[0.06] blur-3xl" />
@@ -478,6 +511,48 @@ export function MessengerPage() {
               className="h-11 flex-1 rounded-xl bg-red-500 text-sm font-bold text-white transition hover:bg-red-600 disabled:opacity-60"
             >
               {deletingMessage ? "Deleting…" : "Delete"}
+            </button>
+          </div>
+        </section>
+      </div>,
+      document.body,
+    )}
+    {deleteConversationOpen && selectedUser && createPortal(
+      <div
+        className="fixed inset-0 z-[120] grid place-items-center bg-black/70 p-4 backdrop-blur-sm"
+        onClick={(event) => {
+          if (event.target === event.currentTarget && !deletingConversation) setDeleteConversationOpen(false);
+        }}
+      >
+        <section
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="delete-conversation-title"
+          aria-describedby="delete-conversation-description"
+          className="w-full max-w-sm rounded-[24px] border border-line/[0.10] bg-surface p-5 shadow-2xl"
+        >
+          <span className="grid h-11 w-11 place-items-center rounded-2xl bg-red-500/10 text-red-500"><Trash2 size={20} /></span>
+          <h2 id="delete-conversation-title" className="mt-4 text-lg font-extrabold">Delete this conversation?</h2>
+          <p id="delete-conversation-description" className="mt-2 text-sm leading-6 text-muted">
+            This hides the conversation only from your inbox. {selectedUser.full_name} will still see their messages.
+          </p>
+          {deleteConversationError && <p role="alert" className="mt-3 rounded-xl bg-red-500/10 px-3 py-2 text-xs text-red-500">{deleteConversationError}</p>}
+          <div className="mt-5 flex gap-2">
+            <button
+              type="button"
+              onClick={() => setDeleteConversationOpen(false)}
+              disabled={deletingConversation}
+              className="h-11 flex-1 rounded-xl border border-line/[0.10] text-sm font-bold text-muted transition hover:bg-elevated disabled:opacity-60"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => void deleteConversation()}
+              disabled={deletingConversation}
+              className="h-11 flex-1 rounded-xl bg-red-500 text-sm font-bold text-white transition hover:bg-red-600 disabled:opacity-60"
+            >
+              {deletingConversation ? "Deleting…" : "Delete for me"}
             </button>
           </div>
         </section>

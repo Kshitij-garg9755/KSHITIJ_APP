@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { ArrowLeft, ArrowRight, Check } from "lucide-react";
+import { ArrowLeft, ArrowRight } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { authApi } from "@/auth/api";
 import { useAuth } from "@/auth/useAuth";
@@ -9,7 +9,7 @@ import { Logo } from "@/components/ui/Logo";
 export function AuthPage() {
   const navigate = useNavigate();
   const { setAuthenticatedUser } = useAuth();
-  const [screen, setScreen] = useState<"welcome" | "account" | "interests">("welcome");
+  const [screen, setScreen] = useState<"welcome" | "account" | "created">("welcome");
   const [flow, setFlow] = useState<"login" | "register">("login");
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
@@ -18,7 +18,6 @@ export function AuthPage() {
   const [assignedUsername, setAssignedUsername] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [selectedInterests, setSelectedInterests] = useState(["Design", "Photography", "Music"]);
 
   const authenticate = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -29,12 +28,12 @@ export function AuthPage() {
         const result = await authApi.register(fullName, email, password);
         setAuthenticatedUser(result.user);
         setAssignedUsername(result.username);
+        setScreen("created");
       } else {
         const result = await authApi.login(username, password);
         setAuthenticatedUser(result.user);
-        setAssignedUsername(result.user.username);
+        navigate("/", { replace: true });
       }
-      setScreen("interests");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not authenticate.");
     } finally {
@@ -74,7 +73,7 @@ export function AuthPage() {
           </form>
           <button onClick={() => { setError(""); setScreen("welcome"); }} className="mt-4 flex h-10 w-full items-center justify-center text-xs font-bold text-muted"><ArrowLeft size={15} className="mr-1" /> Back</button>
         </AuthShell>}
-        {screen === "interests" && <AuthShell title="What interests you?" subtitle="Choose at least three to personalize your feed.">{flow === "register" && <p className="mb-5 rounded-xl bg-primary/10 p-4 text-center text-sm font-bold text-primary">Your username: @{assignedUsername}</p>}<span className="mb-5 grid h-16 w-16 place-items-center rounded-full bg-primary/10 text-primary"><Check size={28} /></span><div className="flex flex-wrap gap-2">{["Design", "Photography", "Music", "Travel", "Technology", "Fashion", "Food", "Fitness"].map((item) => <button key={item} onClick={() => setSelectedInterests((items) => items.includes(item) ? items.filter((value) => value !== item) : [...items, item])} className={`h-10 rounded-full px-4 text-sm font-bold ${selectedInterests.includes(item) ? "bg-primary text-white" : "border border-line/[0.10] text-muted"}`}>{item}</button>)}</div><p className="mt-4 text-xs text-muted">{selectedInterests.length} selected</p><button disabled={selectedInterests.length < 3} onClick={() => navigate("/")} className={`mt-6 flex h-12 w-full items-center justify-center rounded-[14px] text-sm font-bold text-white ${selectedInterests.length >= 3 ? "bg-primary" : "bg-elevated text-muted"}`}>Open KSHITIJ</button></AuthShell>}
+        {screen === "created" && <AuthShell title="Account created" subtitle="Your account is ready. Save this username for your next login."><p className="mb-5 rounded-xl bg-primary/10 p-4 text-center text-sm font-bold text-primary">@{assignedUsername}</p><button onClick={() => navigate("/", { replace: true })} className="h-12 w-full rounded-[14px] bg-primary text-sm font-bold text-white">Open KSHITIJ</button></AuthShell>}
       </section>
     </main>
   );

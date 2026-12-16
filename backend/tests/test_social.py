@@ -46,6 +46,20 @@ class SocialApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201)
         return response.json()["user"]
 
+    def follow_and_accept(
+        self,
+        requester_client: TestClient,
+        requester: dict,
+        target_client: TestClient,
+        target: dict,
+    ):
+        response = requester_client.post(f"/api/users/{target['id']}/follow")
+        self.assertEqual(response.status_code, 200)
+        if response.json()["requested"]:
+            accepted = target_client.post(f"/api/follow-requests/{requester['id']}/accept")
+            self.assertEqual(accepted.status_code, 200)
+        return response
+
     @staticmethod
     def png_upload():
         image_buffer = io.BytesIO()
@@ -129,12 +143,14 @@ class SocialApiTests(unittest.TestCase):
         self.assertEqual(reels.status_code, 200)
         self.assertEqual(reels.json()["posts"][0]["caption"], "First reel")
         self.assertEqual(reels.json()["posts"][0]["media_type"], "video/mp4")
+        requested = self.first.get(f"/api/posts?kind=reel&post_id={reels.json()['posts'][0]['id']}")
+        self.assertEqual([item["id"] for item in requested.json()["posts"]], [reels.json()["posts"][0]["id"]])
 
     def test_owner_can_delete_posts_and_reels_but_other_users_cannot(self):
         owner = self.register(self.first, "owner@gmail.com", "Post Owner")
-        self.register(self.second, "follower@gmail.com", "Follower")
+        follower = self.register(self.second, "follower@gmail.com", "Follower")
         self.register(self.third, "outsider@gmail.com", "Outsider")
-        self.second.post(f"/api/users/{owner['id']}/follow")
+        self.follow_and_accept(self.second, follower, self.first, owner)
 
         post = self.first.post(
             "/api/posts",
@@ -170,8 +186,8 @@ class SocialApiTests(unittest.TestCase):
     def test_messages_persist_between_accounts_and_are_private_to_the_pair(self):
         sender = self.register(self.first, "first@gmail.com", "First Student")
         recipient = self.register(self.second, "second@gmail.com", "Second Student")
-        self.first.post(f"/api/users/{recipient['id']}/follow")
-        self.second.post(f"/api/users/{sender['id']}/follow")
+        self.follow_and_accept(self.first, sender, self.second, recipient)
+        self.follow_and_accept(self.second, recipient, self.first, sender)
 
         sent = self.first.post(
             "/api/messages",
@@ -187,9 +203,9 @@ class SocialApiTests(unittest.TestCase):
         self.assertEqual(self.first.get(f"/api/messages?with_user_id={recipient['id']}").json()["messages"][0]["id"], sent.json()["message"]["id"])
 
     def test_message_contacts_and_sending_are_limited_to_followed_users(self):
-        self.register(self.first, "first@gmail.com", "First Student")
+        first_user = self.register(self.first, "first@gmail.com", "First Student")
         followed = self.register(self.second, "followed@gmail.com", "Followed Student")
-        self.first.post(f"/api/users/{followed['id']}/follow")
+        self.follow_and_accept(self.first, first_user, self.second, followed)
 
         users = self.first.get("/api/messages/users").json()["users"]
         self.assertEqual([item["id"] for item in users], [followed["id"]])
@@ -216,7 +232,10 @@ class SocialApiTests(unittest.TestCase):
             ).status_code,
             403,
         )
-        self.first.delete(f"/api/users/{followed['id']}/follow")
+        self.assertEqual(
+            self.first.delete(f"/api/users/{followed['id']}/follow").json(),
+            {"following": False, "requested": False},
+        )
         self.assertEqual(self.first.get("/api/messages/users").json()["users"], [])
         self.assertEqual(
             self.first.get(f"/api/messages?with_user_id={followed['id']}").status_code,
@@ -242,6 +261,27 @@ class SocialApiTests(unittest.TestCase):
             self.second.request("DELETE", "/api/push-tokens", json={"token": token}).json(),
             {"removed": True},
         )
+
+    def test_push_token_registration_recognizes_service_account_file(self):
+        credentials_path = Path(self.temporary_directory.name) / "firebase.json"
+        credentials_path.write_text('{"source":"file"}', encoding="utf-8")
+        file_app = create_app(
+            replace(self.settings, firebase_service_account_file=str(credentials_path))
+        )
+        file_client = TestClient(file_app)
+        try:
+            self.register(file_client, "file-config@gmail.com", "File Config")
+            response = file_client.post(
+                "/api/push-tokens",
+                json={"token": f"fcm-test-token-{'y' * 24}"},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                response.json(),
+                {"registered": True, "push_enabled": True},
+            )
+        finally:
+            file_client.close()
 
     def test_firebase_service_account_file_is_used_and_inline_json_takes_precedence(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -269,8 +309,8 @@ class SocialApiTests(unittest.TestCase):
         sender = self.register(self.first, "sender@gmail.com", "Message Sender")
         recipient = self.register(self.second, "recipient@gmail.com", "Message Recipient")
         self.register(self.third, "outsider@gmail.com", "Outsider")
-        self.first.post(f"/api/users/{recipient['id']}/follow")
-        self.second.post(f"/api/users/{sender['id']}/follow")
+        self.follow_and_accept(self.first, sender, self.second, recipient)
+        self.follow_and_accept(self.second, recipient, self.first, sender)
 
         image = self.first.post(
             "/api/messages/media",
@@ -304,8 +344,8 @@ class SocialApiTests(unittest.TestCase):
         sender = self.register(self.first, "sender@gmail.com", "Message Sender")
         recipient = self.register(self.second, "recipient@gmail.com", "Message Recipient")
         self.register(self.third, "outsider@gmail.com", "Outsider")
-        self.first.post(f"/api/users/{recipient['id']}/follow")
-        self.second.post(f"/api/users/{sender['id']}/follow")
+        self.follow_and_accept(self.first, sender, self.second, recipient)
+        self.follow_and_accept(self.second, recipient, self.first, sender)
 
         text_message = self.first.post(
             "/api/messages",
@@ -343,10 +383,51 @@ class SocialApiTests(unittest.TestCase):
         self.assertEqual(self.first.get(attachment["media_url"]).status_code, 404)
         self.assertEqual(self.second.get(f"/api/messages?with_user_id={sender['id']}").json()["messages"], [])
 
+    def test_conversation_delete_hides_history_only_for_requesting_account(self):
+        first_user = self.register(self.first, "first@gmail.com", "First Student")
+        second_user = self.register(self.second, "second@gmail.com", "Second Student")
+        self.register(self.third, "third@gmail.com", "Third Student")
+        self.follow_and_accept(self.first, first_user, self.second, second_user)
+        self.follow_and_accept(self.second, second_user, self.first, first_user)
+        first_message = self.first.post(
+            "/api/messages",
+            json={"recipient_id": second_user["id"], "body": "First message"},
+        ).json()["message"]
+        second_message = self.second.post(
+            "/api/messages",
+            json={"recipient_id": first_user["id"], "body": "Second message"},
+        ).json()["message"]
+
+        self.assertEqual(
+            self.third.delete(f"/api/messages/conversations/{first_user['id']}").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.first.delete(f"/api/messages/conversations/{second_user['id']}").json(),
+            {"deleted": True, "scope": "me"},
+        )
+        self.assertEqual(
+            self.first.get(f"/api/messages?with_user_id={second_user['id']}").json()["messages"],
+            [],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.second.get(f"/api/messages?with_user_id={first_user['id']}").json()["messages"]],
+            [first_message["id"], second_message["id"]],
+        )
+
+        new_message = self.first.post(
+            "/api/messages",
+            json={"recipient_id": second_user["id"], "body": "A new conversation"},
+        ).json()["message"]
+        self.assertEqual(
+            [item["id"] for item in self.first.get(f"/api/messages?with_user_id={second_user['id']}").json()["messages"]],
+            [new_message["id"]],
+        )
+
     def test_presence_heartbeat_marks_users_online_until_stale(self):
         owner = self.register(self.first, "owner@gmail.com", "Presence Owner")
         other = self.register(self.second, "other@gmail.com", "Other User")
-        self.first.post(f"/api/users/{other['id']}/follow")
+        self.follow_and_accept(self.first, owner, self.second, other)
 
         users = self.first.get("/api/messages/users").json()["users"]
         self.assertFalse(next(item for item in users if item["id"] == other["id"])["is_online"])
@@ -448,40 +529,131 @@ class SocialApiTests(unittest.TestCase):
         user = self.register(self.first, "first@gmail.com", "First Student")
         updated = self.first.patch(
             "/api/me/profile",
-            json={"full_name": "  Updated Student  ", "bio": "A real profile", "website": "https://example.com"},
+            json={
+                "username": "  Updated.Student  ",
+                "full_name": "  Updated Student  ",
+                "bio": "A real profile",
+                "website": "https://example.com",
+            },
         )
         self.assertEqual(updated.status_code, 200)
         profile = updated.json()["profile"]
+        self.assertEqual(profile["username"], "updated.student")
         self.assertEqual(profile["full_name"], "Updated Student")
         self.assertEqual(profile["bio"], "A real profile")
         self.assertEqual(profile["website"], "https://example.com")
+        self.assertEqual(self.first.get("/api/auth/me").json()["user"]["username"], "updated.student")
+        self.assertEqual(self.first.get(f"/api/profiles/{user['username']}").status_code, 404)
+        self.assertEqual(self.first.patch("/api/me/profile", json={"username": "invalid name"}).status_code, 422)
         self.assertEqual(self.first.patch("/api/me/profile", json={"full_name": "  "}).status_code, 422)
+        other_user = self.register(self.second, "other@gmail.com", "Other Student")
+        self.assertEqual(
+            self.first.patch("/api/me/profile", json={"username": other_user["username"]}).status_code,
+            409,
+        )
 
         avatar = self.first.post("/api/me/avatar", files={"file": self.png_upload()})
         self.assertEqual(avatar.status_code, 201)
         self.assertTrue(avatar.json()["avatar_url"].startswith("/api/media/"))
-        stored_profile = self.first.get(f"/api/profiles/{user['username']}").json()["profile"]
+        stored_profile = self.first.get(f"/api/profiles/{profile['username']}").json()["profile"]
         self.assertEqual(stored_profile["avatar_url"], avatar.json()["avatar_url"])
         self.assertEqual(self.first.get(stored_profile["avatar_url"]).status_code, 200)
 
     def test_follow_updates_feed_connections_and_recipient_notification(self):
         author = self.register(self.first, "author@gmail.com", "Author Student")
         follower = self.register(self.second, "follower@gmail.com", "Follower Student")
+        self.register(self.third, "outsider@gmail.com", "Outsider")
         created = self.first.post("/api/posts", data={"kind": "post", "caption": "Only visible after follow"})
         post_id = created.json()["post"]["id"]
 
         self.assertEqual(self.second.get("/api/posts").json()["posts"], [])
         followed = self.second.post(f"/api/users/{author['id']}/follow")
         self.assertEqual(followed.status_code, 200)
-        self.assertEqual(self.second.get("/api/posts").json()["posts"][0]["id"], post_id)
+        self.assertEqual(followed.json(), {"following": False, "requested": True})
+        self.assertEqual(self.second.get("/api/posts").json()["posts"], [])
+        self.assertTrue(
+            self.second.get(f"/api/profiles/{author['username']}").json()["profile"]["follow_requested"]
+        )
+        listed_author = next(
+            item for item in self.second.get("/api/users").json()["users"] if item["id"] == author["id"]
+        )
+        self.assertTrue(listed_author["follow_requested"])
+        self.assertEqual(
+            self.second.post(f"/api/users/{author['id']}/follow").json(),
+            {"following": False, "requested": True},
+        )
 
         followers = self.first.get(f"/api/profiles/{author['username']}/followers").json()["users"]
-        self.assertEqual([item["id"] for item in followers], [follower["id"]])
+        self.assertEqual(followers, [])
         notifications = self.first.get("/api/notifications").json()["notifications"]
+        self.assertEqual(len(notifications), 1)
         self.assertEqual(notifications[0]["kind"], "follow")
         self.assertEqual(notifications[0]["actor"]["id"], follower["id"])
-        self.assertEqual(self.second.delete(f"/api/users/{author['id']}/follow").json(), {"following": False})
+        self.assertTrue(notifications[0]["actor"]["follow_request_pending"])
+        self.assertFalse(notifications[0]["actor"]["is_following"])
+        self.assertEqual(
+            self.third.post(f"/api/follow-requests/{follower['id']}/accept").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.first.post(f"/api/follow-requests/{follower['id']}/accept").json(),
+            {"following": True, "accepted": True},
+        )
+        self.assertEqual(self.second.get("/api/posts").json()["posts"][0]["id"], post_id)
+        self.assertFalse(
+            self.second.get(f"/api/profiles/{author['username']}").json()["profile"]["follow_requested"]
+        )
+        followers = self.first.get(f"/api/profiles/{author['username']}/followers").json()["users"]
+        self.assertEqual([item["id"] for item in followers], [follower["id"]])
+        self.assertTrue(
+            self.second.get(f"/api/profiles/{author['username']}").json()["profile"]["is_following"]
+        )
+        notifications = self.first.get("/api/notifications").json()["notifications"]
+        self.assertFalse(notifications[0]["actor"]["follow_request_pending"])
+        self.assertFalse(notifications[0]["actor"]["is_following"])
+        self.assertTrue(notifications[0]["read"])
+        self.assertEqual(
+            self.second.post(f"/api/users/{author['id']}/follow").json(),
+            {"following": True, "requested": False},
+        )
+        self.assertEqual(
+            self.second.delete(f"/api/users/{author['id']}/follow").json(),
+            {"following": False, "requested": False},
+        )
         self.assertEqual(self.second.get("/api/posts").json()["posts"], [])
+
+    def test_follow_requests_can_be_rejected_and_cancelled(self):
+        requester = self.register(self.first, "requester@gmail.com", "Follow Requester")
+        target = self.register(self.second, "target@gmail.com", "Follow Target")
+        self.register(self.third, "outsider@gmail.com", "Outsider")
+
+        request = self.first.post(f"/api/users/{target['id']}/follow")
+        self.assertEqual(request.json(), {"following": False, "requested": True})
+        self.assertEqual(
+            self.third.post(f"/api/follow-requests/{requester['id']}/reject").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.second.post(f"/api/follow-requests/{requester['id']}/reject").json(),
+            {"rejected": True},
+        )
+        self.assertEqual(self.second.get("/api/notifications").json()["notifications"], [])
+        self.assertFalse(
+            self.first.get(f"/api/profiles/{target['username']}").json()["profile"]["follow_requested"]
+        )
+        self.assertEqual(
+            self.first.post(f"/api/users/{target['id']}/follow").json(),
+            {"following": False, "requested": True},
+        )
+        self.assertEqual(
+            self.first.delete(f"/api/users/{target['id']}/follow").json(),
+            {"following": False, "requested": False},
+        )
+        self.assertEqual(self.second.get("/api/notifications").json()["notifications"], [])
+        self.assertEqual(
+            self.second.get(f"/api/profiles/{requester['username']}/followers").json()["users"],
+            [],
+        )
 
     def test_likes_comments_and_notification_read_are_owned_by_recipient(self):
         author = self.register(self.first, "author@gmail.com", "Author Student")
@@ -511,6 +683,16 @@ class SocialApiTests(unittest.TestCase):
         read_notifications = self.first.get("/api/notifications").json()
         self.assertEqual(read_notifications["unread_count"], 0)
         self.assertTrue(all(item["read"] for item in read_notifications["notifications"]))
+        notification_id = read_notifications["notifications"][0]["id"]
+        self.assertEqual(self.second.delete(f"/api/notifications/{notification_id}").status_code, 404)
+        self.assertEqual(
+            self.first.delete(f"/api/notifications/{notification_id}").json(),
+            {"deleted": True},
+        )
+        self.assertNotIn(
+            notification_id,
+            [item["id"] for item in self.first.get("/api/notifications").json()["notifications"]],
+        )
         unliked = self.second.delete(f"/api/posts/{post['id']}/likes")
         self.assertEqual(unliked.json(), {"liked": False, "like_count": 0})
         author_post = self.first.get("/api/posts").json()["posts"][0]
@@ -521,7 +703,7 @@ class SocialApiTests(unittest.TestCase):
         owner = self.register(self.first, "owner@gmail.com", "Story Owner")
         follower = self.register(self.second, "follower@gmail.com", "Story Follower")
         self.register(self.third, "outsider@gmail.com", "Story Outsider")
-        self.second.post(f"/api/users/{owner['id']}/follow")
+        self.follow_and_accept(self.second, follower, self.first, owner)
         created = self.first.post(
             "/api/stories",
             data={"caption": "Temporary story"},
@@ -557,7 +739,7 @@ class SocialApiTests(unittest.TestCase):
         owner = self.register(self.first, "owner@gmail.com", "Story Owner")
         follower = self.register(self.second, "follower@gmail.com", "Story Follower")
         self.register(self.third, "outsider@gmail.com", "Story Outsider")
-        self.second.post(f"/api/users/{owner['id']}/follow")
+        self.follow_and_accept(self.second, follower, self.first, owner)
         story = self.first.post(
             "/api/stories",
             data={"caption": "Interactions"},

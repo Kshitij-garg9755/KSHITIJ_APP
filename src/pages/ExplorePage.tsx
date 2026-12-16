@@ -65,9 +65,12 @@ export function ExplorePage() {
   async function toggleFollow(person: SocialUser) {
     setActionError("");
     try {
-      if (person.is_following) await socialApi.unfollowUser(person.id);
-      else await socialApi.followUser(person.id);
-      setUsers((current) => current.map((item) => item.id === person.id ? { ...item, is_following: !person.is_following } : item));
+      const result = person.is_following || person.follow_requested
+        ? await socialApi.unfollowUser(person.id)
+        : await socialApi.followUser(person.id);
+      setUsers((current) => current.map((item) => item.id === person.id
+        ? { ...item, is_following: result.following, follow_requested: result.requested }
+        : item));
       setRefreshKey((key) => key + 1);
     } catch (requestError) {
       setActionError(requestError instanceof Error ? requestError.message : "Could not update follow status.");
@@ -98,7 +101,7 @@ export function ExplorePage() {
                 <Link to={`/profile/${encodeURIComponent(person.username)}`} className="mt-3 max-w-full truncate text-sm font-bold hover:underline">{person.full_name}</Link>
                 <p className="max-w-full truncate text-xs text-muted">@{person.username}</p>
                 {person.bio && <p className="mt-2 line-clamp-2 text-center text-xs text-muted">{person.bio}</p>}
-                <button onClick={() => void toggleFollow(person)} className={`mt-4 h-9 w-full rounded-full text-xs font-bold ${person.is_following ? "bg-elevated text-muted" : "bg-primary text-white"}`}>{person.is_following ? "Following" : "Follow"}</button>
+                <button onClick={() => void toggleFollow(person)} aria-pressed={person.is_following || person.follow_requested} className={`mt-4 h-9 w-full rounded-full text-xs font-bold ${person.is_following || person.follow_requested ? "bg-elevated text-muted" : "bg-primary text-white"}`}>{person.is_following ? "Following" : person.follow_requested ? "Requested" : "Follow"}</button>
               </article>
             ))}
           </div>

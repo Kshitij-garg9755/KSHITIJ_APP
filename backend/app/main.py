@@ -167,9 +167,20 @@ class PushTokenRequest(BaseModel):
 
 
 class ProfileUpdate(BaseModel):
+    username: str | None = Field(default=None, min_length=3, max_length=30)
     full_name: str | None = Field(default=None, min_length=2, max_length=150)
     bio: str | None = Field(default=None, max_length=500)
     website: str | None = Field(default=None, max_length=255)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if not USERNAME_PATTERN.fullmatch(normalized):
+            raise ValueError("Enter a valid username")
+        return normalized
 
     @field_validator("full_name")
     @classmethod
@@ -418,6 +429,23 @@ def _initialize_database(database_path: str) -> None:
             """
             CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created
             ON notifications(recipient_id, created_at DESC, id DESC)
+            """
+        )
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS follow_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                requester_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                target_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                notification_id INTEGER NOT NULL UNIQUE REFERENCES notifications(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted')),
+                created_at INTEGER NOT NULL,
+                CHECK (requester_id <> target_id)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_follow_requests_pending_pair
+                ON follow_requests(requester_id, target_id) WHERE status = 'pending';
+            CREATE INDEX IF NOT EXISTS idx_follow_requests_target_status
+                ON follow_requests(target_id, status, id DESC);
             """
         )
         message_columns = {
@@ -685,18 +713,23 @@ def _profile_data(connection: sqlite3.Connection, profile_user_id: int, viewer_i
                (SELECT COUNT(*) FROM follows WHERE follower_id = u.id) AS following_count,
                EXISTS(
                    SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = u.id
-               ) AS is_following
+               ) AS is_following,
+               EXISTS(
+                   SELECT 1 FROM follow_requests
+                   WHERE requester_id = ? AND target_id = u.id AND status = 'pending'
+               ) AS follow_requested
         FROM users u
         LEFT JOIN profiles p ON p.user_id = u.id
         WHERE u.id = ?
         """,
-        (viewer_id, profile_user_id),
+        (viewer_id, viewer_id, profile_user_id),
     ).fetchone()
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
     result = dict(row)
     result["avatar_url"] = f"/api/media/{result.pop('avatar_media_id')}" if result.get("avatar_media_id") else None
     result["is_following"] = bool(result["is_following"])
+    result["follow_requested"] = bool(result["follow_requested"])
     return result
 
 
@@ -707,6 +740,7 @@ def _user_summary(row: sqlite3.Row) -> dict:
         "full_name": row["full_name"],
         "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
         "is_following": bool(row["is_following"]),
+        "follow_requested": bool(row["follow_requested"]) if "follow_requested" in row.keys() else False,
     }
 
 
@@ -806,7 +840,7 @@ def _send_push_notification(
     elif kind == "comment":
         title, body = "New comment", f"{actor_name} commented on your post."
     else:
-        title, body = "New follower", f"{actor_name} started following you."
+        title, body = "Follow request", f"{actor_name} requested to follow you."
 
     if kind == "message" and follows_actor:
         href = f"/messages?userId={actor_id}"
@@ -936,7 +970,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        EXISTS(
                            SELECT 1 FROM follows
                            WHERE follower_id = ? AND followed_id = u.id
-                       ) AS is_following
+                       ) AS is_following,
+                       EXISTS(
+                           SELECT 1 FROM follow_requests
+                           WHERE requester_id = ? AND target_id = u.id AND status = 'pending'
+                       ) AS follow_requested
                 FROM users u
                 LEFT JOIN profiles p ON p.user_id = u.id
                 WHERE u.id <> ?
@@ -944,7 +982,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ORDER BY u.full_name COLLATE NOCASE
                 LIMIT ?
                 """,
-                (user["id"], user["id"], q.strip(), search, search, limit),
+                (user["id"], user["id"], user["id"], q.strip(), search, search, limit),
             ).fetchall()
         return {
             "users": [
@@ -955,6 +993,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "bio": row["bio"] or "",
                     "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
                     "is_following": bool(row["is_following"]),
+                    "follow_requested": bool(row["follow_requested"]),
                 }
                 for row in rows
             ]
@@ -978,6 +1017,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         now = int(time.time())
         with _database_connection(config.database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if "username" in values and values["username"] is not None:
+                existing = connection.execute(
+                    "SELECT 1 FROM users WHERE lower(username) = lower(?) AND id <> ?",
+                    (values["username"], user["id"]),
+                ).fetchone()
+                if existing is not None:
+                    connection.rollback()
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="That username is already taken")
+                try:
+                    connection.execute(
+                        "UPDATE users SET username = ? WHERE id = ?",
+                        (values["username"], user["id"]),
+                    )
+                except sqlite3.IntegrityError:
+                    connection.rollback()
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="That username is already taken") from None
             if "full_name" in values and values["full_name"] is not None:
                 connection.execute(
                     "UPDATE users SET full_name = ? WHERE id = ?",
@@ -1099,31 +1154,122 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if target is None:
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+            already_following = connection.execute(
+                "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
+                (user["id"], target_user_id),
+            ).fetchone()
+            if already_following:
+                connection.commit()
+                return {"following": True, "requested": False}
+            existing_request = connection.execute(
+                """
+                SELECT 1 FROM follow_requests
+                WHERE requester_id = ? AND target_id = ? AND status = 'pending'
+                """,
+                (user["id"], target_user_id),
+            ).fetchone()
+            if existing_request:
+                connection.commit()
+                return {"following": False, "requested": True}
             if not _allow_rate(
                 connection, config.auth_hash_secret, "follow-user", str(user["id"]), now, 60, 3600
             ):
                 connection.commit()
                 raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Follow rate limit reached")
-            inserted = connection.execute(
-                "INSERT OR IGNORE INTO follows(follower_id, followed_id, created_at) VALUES (?, ?, ?)",
-                (user["id"], target_user_id, now),
-            ).rowcount
-            should_notify = False
-            if inserted:
-                should_notify = _create_notification(connection, target_user_id, user["id"], "follow", now)
+            notification = connection.execute(
+                """
+                INSERT INTO notifications(recipient_id, actor_id, kind, created_at)
+                VALUES (?, ?, 'follow', ?)
+                """,
+                (target_user_id, user["id"], now),
+            )
+            connection.execute(
+                """
+                INSERT INTO follow_requests(requester_id, target_id, notification_id, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user["id"], target_user_id, notification.lastrowid, now),
+            )
             connection.commit()
-        if should_notify:
-            _send_push_notification(config, target_user_id, user["id"], "follow")
-        return {"following": True}
+        _send_push_notification(config, target_user_id, user["id"], "follow")
+        return {"following": False, "requested": True}
 
     @app.delete("/api/users/{target_user_id}/follow")
     def unfollow_user(target_user_id: int, user: dict = Depends(current_user)):
         with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 "DELETE FROM follows WHERE follower_id = ? AND followed_id = ?",
                 (user["id"], target_user_id),
             )
-        return {"following": False}
+            pending = connection.execute(
+                """
+                SELECT notification_id FROM follow_requests
+                WHERE requester_id = ? AND target_id = ? AND status = 'pending'
+                """,
+                (user["id"], target_user_id),
+            ).fetchone()
+            if pending:
+                connection.execute(
+                    "DELETE FROM notifications WHERE id = ? AND recipient_id = ?",
+                    (pending["notification_id"], target_user_id),
+                )
+            connection.commit()
+        return {"following": False, "requested": False}
+
+    @app.post("/api/follow-requests/{requester_id}/accept")
+    def accept_follow_request(requester_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            request = connection.execute(
+                """
+                SELECT notification_id FROM follow_requests
+                WHERE requester_id = ? AND target_id = ? AND status = 'pending'
+                """,
+                (requester_id, user["id"]),
+            ).fetchone()
+            if request is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Follow request not found")
+            connection.execute(
+                "UPDATE follow_requests SET status = 'accepted' WHERE notification_id = ?",
+                (request["notification_id"],),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO follows(follower_id, followed_id, created_at) VALUES (?, ?, ?)",
+                (requester_id, user["id"], now),
+            )
+            connection.execute(
+                """
+                UPDATE notifications SET read_at = COALESCE(read_at, ?)
+                WHERE id = ? AND recipient_id = ?
+                """,
+                (now, request["notification_id"], user["id"]),
+            )
+            connection.commit()
+        return {"following": True, "accepted": True}
+
+    @app.post("/api/follow-requests/{requester_id}/reject")
+    def reject_follow_request(requester_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            request = connection.execute(
+                """
+                SELECT notification_id FROM follow_requests
+                WHERE requester_id = ? AND target_id = ? AND status = 'pending'
+                """,
+                (requester_id, user["id"]),
+            ).fetchone()
+            if request is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Follow request not found")
+            connection.execute(
+                "DELETE FROM notifications WHERE id = ? AND recipient_id = ?",
+                (request["notification_id"], user["id"]),
+            )
+            connection.commit()
+        return {"rejected": True}
 
     @app.get("/api/notifications")
     def list_notifications(
@@ -1138,6 +1284,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                            SELECT 1 FROM follows
                            WHERE follower_id = ? AND followed_id = actor.id
                        ) AS actor_is_following,
+                       EXISTS(
+                           SELECT 1 FROM follow_requests fr
+                           WHERE fr.notification_id = n.id
+                             AND fr.requester_id = actor.id
+                             AND fr.target_id = n.recipient_id
+                             AND fr.status = 'pending'
+                       ) AS actor_follow_request_pending,
                        actor.id AS actor_id, actor.username AS actor_username,
                        actor.full_name AS actor_name, p.avatar_media_id
                 FROM notifications n
@@ -1166,6 +1319,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "full_name": row["actor_name"],
                         "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
                         "is_following": bool(row["actor_is_following"]),
+                        "follow_request_pending": bool(row["actor_follow_request_pending"]),
                     },
                 }
                 for row in rows
@@ -1192,6 +1346,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (int(time.time()), user["id"]),
             )
         return {"read": True}
+
+    @app.delete("/api/notifications/{notification_id}")
+    def delete_notification(notification_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            result = connection.execute(
+                "DELETE FROM notifications WHERE id = ? AND recipient_id = ?",
+                (notification_id, user["id"]),
+            )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
+        return {"deleted": True}
 
     @app.get("/api/stories")
     def list_stories(user: dict = Depends(current_user)):
@@ -1464,6 +1629,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def list_posts(
         kind: str | None = Query(default=None),
         author_id: int | None = Query(default=None, gt=0),
+        post_id: int | None = Query(default=None, gt=0),
         limit: int = Query(default=30, ge=1, le=50),
         user: dict = Depends(current_user),
     ):
@@ -1479,6 +1645,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             filters.append("p.author_id = ?")
             parameters.append(author_id)
+        if post_id is not None:
+            filters.append("p.id = ?")
+            parameters.append(post_id)
         if kind is not None:
             filters.append("p.kind = ?")
             parameters.append(kind)
@@ -1814,33 +1983,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return {
             "registered": True,
-            "push_enabled": bool(config.firebase_service_account_json),
-        }
-
-    @app.delete("/api/push-tokens")
-    def unregister_push_token(payload: PushTokenRequest, user: dict = Depends(current_user)):
-        with _database_connection(config.database_path) as connection:
-            result = connection.execute(
-                "DELETE FROM push_tokens WHERE token = ? AND user_id = ?",
-                (payload.token, user["id"]),
-            )
-        return {"removed": result.rowcount > 0}
-
-    @app.post("/api/push-tokens")
-    def register_push_token(payload: PushTokenRequest, user: dict = Depends(current_user)):
-        with _database_connection(config.database_path) as connection:
-            connection.execute(
-                """
-                INSERT INTO push_tokens(token, user_id, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(token) DO UPDATE SET
-                    user_id = excluded.user_id,
-                    updated_at = excluded.updated_at
-                """,
-                (payload.token, user["id"], int(time.time())),
-            )
-        return {
-            "registered": True,
-            "push_enabled": bool(config.firebase_service_account_json),
+            "push_enabled": _load_firebase_service_account(config) is not None,
         }
 
     @app.delete("/api/push-tokens")
@@ -1930,6 +2073,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for row in reversed(rows)
             ]
         }
+
+    @app.delete("/api/messages/conversations/{other_user_id}")
+    def hide_conversation_for_me(other_user_id: int, user: dict = Depends(current_user)):
+        if other_user_id == user["id"]:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Cannot delete your own conversation")
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            has_conversation = connection.execute(
+                """
+                SELECT 1 FROM messages
+                WHERE (sender_id = ? AND recipient_id = ?)
+                   OR (sender_id = ? AND recipient_id = ?)
+                LIMIT 1
+                """,
+                (user["id"], other_user_id, other_user_id, user["id"]),
+            ).fetchone()
+            if has_conversation is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO message_hidden_for(message_id, user_id, hidden_at)
+                SELECT id, ?, ? FROM messages
+                WHERE (sender_id = ? AND recipient_id = ?)
+                   OR (sender_id = ? AND recipient_id = ?)
+                """,
+                (user["id"], now, user["id"], other_user_id, other_user_id, user["id"]),
+            )
+            connection.commit()
+        return {"deleted": True, "scope": "me"}
 
     @app.delete("/api/messages/{message_id}/for-me")
     def hide_message_for_me(message_id: int, user: dict = Depends(current_user)):

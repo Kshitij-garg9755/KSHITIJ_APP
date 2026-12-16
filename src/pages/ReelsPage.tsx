@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { Clapperboard, MessageCircle, Volume2, VolumeX } from "lucide-react";
+import { Clapperboard, LoaderCircle, MessageCircle, RefreshCw, Volume2, VolumeX, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { PostActions } from "@/social/PostActions";
-import { socialApi, type SocialPost } from "@/social/api";
+import { socialApi, type MessageUser, type SocialPost } from "@/social/api";
 
 export function ReelsPage() {
   const [reels, setReels] = useState<SocialPost[]>([]);
@@ -12,16 +12,32 @@ export function ReelsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [playbackError, setPlaybackError] = useState("");
+  const [playbackLoading, setPlaybackLoading] = useState(true);
+  const [shareReel, setShareReel] = useState<SocialPost | null>(null);
+  const [shareUsers, setShareUsers] = useState<MessageUser[]>([]);
+  const [shareRecipientId, setShareRecipientId] = useState<number | null>(null);
+  const [shareLoading, setShareLoading] = useState(false);
+  const [shareSending, setShareSending] = useState(false);
+  const [shareError, setShareError] = useState("");
+  const [shareFeedback, setShareFeedback] = useState("");
   const [searchParams] = useSearchParams();
+  const requestedPost = searchParams.get("post");
   const listRef = useRef<HTMLDivElement>(null);
   const videosRef = useRef(new Map<number, HTMLVideoElement>());
+  const activeReelIdRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     let active = true;
     const requestedUserId = Number(searchParams.get("userId"));
     const authorId = Number.isInteger(requestedUserId) && requestedUserId > 0 ? requestedUserId : undefined;
     socialApi.listPosts("reel", authorId)
-      .then(({ posts }) => {
+      .then(async ({ posts }) => {
+        const requestedId = Number(requestedPost);
+        if (Number.isInteger(requestedId) && requestedId > 0 && !posts.some((reel) => reel.id === requestedId)) {
+          const { posts: requestedReel } = await socialApi.listPosts("reel", authorId, requestedId);
+          if (active) setReels([...posts, ...requestedReel]);
+          return;
+        }
         if (active) setReels(posts);
       })
       .catch((requestError: unknown) => {
@@ -33,35 +49,56 @@ export function ReelsPage() {
     return () => {
       active = false;
     };
-  }, [searchParams]);
+  }, [requestedPost, searchParams]);
 
   useEffect(() => {
     if (!reels.length) return;
-    const requestedId = Number(searchParams.get("post"));
+    const requestedId = Number(requestedPost);
     if (Number.isInteger(requestedId) && requestedId > 0) {
       const requestedIndex = reels.findIndex((reel) => reel.id === requestedId);
       if (requestedIndex >= 0) setIndex(requestedIndex);
     }
-  }, [reels, searchParams]);
+  }, [reels, requestedPost]);
 
   useEffect(() => {
     const root = listRef.current;
     if (!root || !reels.length) return;
-    const observer = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
-          const itemIndex = Number((entry.target as HTMLElement).dataset.index);
-          if (Number.isInteger(itemIndex)) setIndex(itemIndex);
+    let settleTimer: number | undefined;
+    const activateMostVisibleReel = () => {
+      const rootBounds = root.getBoundingClientRect();
+      const rootCenter = rootBounds.top + rootBounds.height / 2;
+      let activeIndex = -1;
+      let closestDistance = Number.POSITIVE_INFINITY;
+      root.querySelectorAll<HTMLElement>("[data-index]").forEach((item) => {
+        const bounds = item.getBoundingClientRect();
+        if (bounds.bottom <= rootBounds.top || bounds.top >= rootBounds.bottom) return;
+        const itemIndex = Number(item.dataset.index);
+        const distance = Math.abs(bounds.top + bounds.height / 2 - rootCenter);
+        if (Number.isInteger(itemIndex) && distance < closestDistance) {
+          activeIndex = itemIndex;
+          closestDistance = distance;
         }
-      }
-    }, { root, threshold: [0.6] });
-    root.querySelectorAll<HTMLElement>("[data-index]").forEach((item) => observer.observe(item));
-    return () => observer.disconnect();
+      });
+      if (activeIndex >= 0) setIndex((current) => current === activeIndex ? current : activeIndex);
+    };
+    const handleScroll = () => {
+      window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(activateMostVisibleReel, 120);
+    };
+    root.addEventListener("scroll", handleScroll, { passive: true });
+    root.addEventListener("scrollend", activateMostVisibleReel);
+    activateMostVisibleReel();
+    return () => {
+      window.clearTimeout(settleTimer);
+      root.removeEventListener("scroll", handleScroll);
+      root.removeEventListener("scrollend", activateMostVisibleReel);
+    };
   }, [reels]);
 
   useEffect(() => {
-    videosRef.current.forEach((video, videoIndex) => {
-      const isActive = videoIndex === index;
+    const activeReelId = reels[index]?.id;
+    videosRef.current.forEach((video, reelId) => {
+      const isActive = reelId === activeReelId;
       video.muted = muted || !isActive;
       if (!isActive) video.pause();
     });
@@ -70,13 +107,24 @@ export function ReelsPage() {
   useEffect(() => {
     let active = true;
     setPlaybackError("");
-    const activeVideo = videosRef.current.get(index);
-    if (activeVideo?.paused) {
+    const activeReelId = reels[index]?.id;
+    activeReelIdRef.current = activeReelId;
+    const activeVideo = activeReelId === undefined ? undefined : videosRef.current.get(activeReelId);
+    if (!activeVideo) {
+      setPlaybackLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    setPlaybackLoading(activeVideo.readyState < HTMLMediaElement.HAVE_FUTURE_DATA);
+    if (activeVideo.paused) {
       activeVideo.play().catch((playError: unknown) => {
         if (!active || (playError instanceof DOMException && playError.name === "AbortError")) return;
+        setPlaybackLoading(false);
         setPlaybackError(
           playError instanceof DOMException && playError.name === "NotAllowedError"
-            ? "Tap the video to start playback."
+            ? "Playback needs your permission. Tap Retry or the video controls."
             : "This reel could not start playing.",
         );
       });
@@ -88,10 +136,43 @@ export function ReelsPage() {
   }, [index, reels]);
 
   useEffect(() => {
-    const activeReel = reels[index];
-    if (!activeReel) return;
-    document.getElementById(`reel-${activeReel.id}`)?.scrollIntoView({ block: "start" });
-  }, [index, reels]);
+    const requestedId = Number(requestedPost);
+    if (!Number.isInteger(requestedId) || requestedId <= 0 || !reels.some((reel) => reel.id === requestedId)) return;
+    document.getElementById(`reel-${requestedId}`)?.scrollIntoView({ block: "start" });
+  }, [reels, requestedPost]);
+
+  function handlePlaybackFailure(playError: unknown) {
+    if (playError instanceof DOMException && playError.name === "AbortError") return;
+    setPlaybackLoading(false);
+    setPlaybackError(
+      playError instanceof DOMException && playError.name === "NotAllowedError"
+        ? "Playback needs your permission. Tap Retry or the video controls."
+        : "This reel could not start playing.",
+    );
+  }
+
+  function retryPlayback() {
+    const activeReelId = reels[index]?.id;
+    const video = activeReelId === undefined ? undefined : videosRef.current.get(activeReelId);
+    if (!video) return;
+
+    setPlaybackError("");
+    setPlaybackLoading(true);
+    if (!video.error) {
+      video.play().catch(handlePlaybackFailure);
+      return;
+    }
+
+    const resumeAt = video.currentTime;
+    video.addEventListener("loadedmetadata", () => {
+      if (activeReelIdRef.current !== activeReelId) return;
+      if (resumeAt > 0 && Number.isFinite(video.duration)) {
+        video.currentTime = Math.min(resumeAt, Math.max(0, video.duration - 0.25));
+      }
+      video.play().catch(handlePlaybackFailure);
+    }, { once: true });
+    video.load();
+  }
 
   function removeReel(reelId: number) {
     const deletedIndex = reels.findIndex((reel) => reel.id === reelId);
@@ -101,6 +182,40 @@ export function ReelsPage() {
       if (deletedIndex === current) return Math.max(0, Math.min(current, reels.length - 2));
       return current;
     });
+  }
+
+  async function openReelShare(reel: SocialPost) {
+    setShareReel(reel);
+    setShareUsers([]);
+    setShareRecipientId(null);
+    setShareLoading(true);
+    setShareError("");
+    setShareFeedback("");
+    try {
+      const { users } = await socialApi.listMessageUsers();
+      setShareUsers(users);
+      setShareRecipientId(users[0]?.id ?? null);
+    } catch (requestError) {
+      setShareError(requestError instanceof Error ? requestError.message : "Could not load message recipients.");
+    } finally {
+      setShareLoading(false);
+    }
+  }
+
+  async function sendReelToMessage() {
+    if (!shareReel || shareRecipientId === null || shareSending) return;
+    setShareSending(true);
+    setShareError("");
+    try {
+      const reelUrl = `${window.location.origin}/reels?userId=${shareReel.author_id}&post=${shareReel.id}`;
+      await socialApi.sendMessage(shareRecipientId, `Check out this reel: ${reelUrl}`);
+      setShareReel(null);
+      setShareFeedback("Reel shared in messages.");
+    } catch (requestError) {
+      setShareError(requestError instanceof Error ? requestError.message : "Could not share this reel.");
+    } finally {
+      setShareSending(false);
+    }
   }
 
   if (loading) return <div className="grid h-[calc(100dvh-68px)] place-items-center text-sm text-muted">Loading reels…</div>;
@@ -114,6 +229,7 @@ export function ReelsPage() {
   }
 
   return (
+    <>
     <div ref={listRef} className="h-[calc(100dvh-68px)] snap-y snap-mandatory overflow-y-auto overscroll-contain bg-[#09090d] md:h-screen" aria-label="Reels feed">
       {reels.map((reel, itemIndex) => (
         <article key={reel.id} id={`reel-${reel.id}`} data-index={itemIndex} className="relative mx-auto h-[calc(100dvh-68px)] min-h-[480px] max-w-[540px] snap-start snap-always overflow-hidden bg-black text-white sm:p-2 md:h-screen md:p-4">
@@ -121,25 +237,20 @@ export function ReelsPage() {
           {reel.media_url && reel.media_type?.startsWith("video/") ? (
             <video
               ref={(video) => {
-                if (video) videosRef.current.set(itemIndex, video);
-                else videosRef.current.delete(itemIndex);
+                if (video) videosRef.current.set(reel.id, video);
+                else videosRef.current.delete(reel.id);
               }}
               src={reel.media_url}
               controls
-              autoPlay={index === itemIndex}
               muted={muted || index !== itemIndex}
               loop
               playsInline
-              preload={index === itemIndex ? "auto" : "metadata"}
+              preload={itemIndex === index || itemIndex === index + 1 ? "auto" : "metadata"}
               onPlay={(event) => {
                 const currentVideo = event.currentTarget;
-                if (itemIndex !== index) {
-                  currentVideo.pause();
-                  currentVideo.muted = true;
-                  return;
-                }
-                videosRef.current.forEach((otherVideo, otherIndex) => {
-                  if (otherIndex !== itemIndex) {
+                if (reel.id !== reels[index]?.id) setIndex(itemIndex);
+                videosRef.current.forEach((otherVideo, reelId) => {
+                  if (reelId !== reel.id) {
                     otherVideo.pause();
                     otherVideo.muted = true;
                   }
@@ -147,7 +258,30 @@ export function ReelsPage() {
                 currentVideo.muted = muted;
                 setPlaybackError("");
               }}
-              onPlaying={() => setPlaybackError("")}
+              onLoadStart={() => {
+                if (reel.id === reels[index]?.id) setPlaybackLoading(true);
+              }}
+              onCanPlay={() => {
+                if (reel.id === reels[index]?.id) {
+                  setPlaybackLoading(false);
+                  setPlaybackError("");
+                }
+              }}
+              onWaiting={() => {
+                if (reel.id === reels[index]?.id) setPlaybackLoading(true);
+              }}
+              onPlaying={() => {
+                if (reel.id === reels[index]?.id) {
+                  setPlaybackLoading(false);
+                  setPlaybackError("");
+                }
+              }}
+              onError={() => {
+                if (reel.id === reels[index]?.id) {
+                  setPlaybackLoading(false);
+                  setPlaybackError("This reel could not be loaded.");
+                }
+              }}
               className="absolute inset-0 h-full w-full object-contain sm:object-cover"
             />
           ) : (
@@ -155,6 +289,21 @@ export function ReelsPage() {
           )}
           <div className="pointer-events-none absolute inset-x-0 top-0 h-40 bg-gradient-to-b from-black/65 to-transparent" />
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[58%] bg-gradient-to-t from-black/95 via-black/45 to-transparent" />
+          {reel.id === reels[index]?.id && playbackLoading && !playbackError && (
+            <div role="status" className="absolute left-1/2 top-1/2 z-10 flex -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-full bg-black/65 px-4 py-2 text-xs text-white backdrop-blur-md">
+              <LoaderCircle size={16} className="animate-spin" />
+              Loading reel…
+            </div>
+          )}
+          {reel.id === reels[index]?.id && playbackError && (
+            <div role="alert" className="absolute left-1/2 top-1/2 z-10 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-3 rounded-2xl bg-black/75 px-5 py-4 text-center text-xs text-white backdrop-blur-md">
+              <p>{playbackError}</p>
+              <button type="button" onClick={retryPlayback} className="inline-flex min-h-9 items-center gap-2 rounded-full bg-primary px-4 font-bold text-white">
+                <RefreshCw size={14} />
+                Retry
+              </button>
+            </div>
+          )}
 
           <header className="absolute left-4 right-4 top-4 z-10 flex items-center gap-2 sm:left-7 sm:right-7 sm:top-7">
             <span className="grid h-9 w-9 place-items-center rounded-full border border-white/15 bg-black/35 backdrop-blur-md"><Clapperboard size={17} /></span>
@@ -162,7 +311,6 @@ export function ReelsPage() {
               <p className="text-sm font-extrabold tracking-wide">Reels</p>
               <p className="text-[10px] text-white/65">Swipe to explore</p>
             </div>
-            <span className="rounded-full border border-white/15 bg-black/35 px-3 py-1.5 text-[10px] font-semibold tabular-nums text-white/85 backdrop-blur-md">{itemIndex + 1} <span className="text-white/45">/</span> {reels.length}</span>
             <button onClick={() => setMuted((value) => !value)} className="grid h-9 w-9 place-items-center rounded-full border border-white/15 bg-black/35 backdrop-blur-md transition hover:bg-black/60" aria-label={muted ? "Unmute reel" : "Mute reel"}>{muted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>
           </header>
 
@@ -180,12 +328,85 @@ export function ReelsPage() {
             </div>
             {reel.caption && <p className="mb-3 line-clamp-2 max-w-[92%] text-sm leading-5 text-white/90">{reel.caption}</p>}
             <div className="rounded-[18px] border border-white/10 bg-black/30 pt-3 backdrop-blur-md">
-              <PostActions post={reel} dark onDeleted={() => removeReel(reel.id)} />
+              <PostActions
+                post={reel}
+                dark
+                onDeleted={() => removeReel(reel.id)}
+                onShareToMessages={() => void openReelShare(reel)}
+              />
             </div>
           </div>
           </div>
         </article>
       ))}
     </div>
+    {shareReel && (
+      <div
+        className="fixed inset-0 z-[120] grid place-items-center bg-black/70 p-4 backdrop-blur-sm"
+        onClick={(event) => {
+          if (event.target === event.currentTarget && !shareSending) setShareReel(null);
+        }}
+      >
+        <section
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="share-reel-title"
+          className="max-h-[80dvh] w-full max-w-sm overflow-hidden rounded-[24px] border border-line/[0.10] bg-surface shadow-2xl"
+        >
+          <header className="flex h-14 items-center border-b border-line/[0.08] px-4">
+            <h2 id="share-reel-title" className="font-extrabold">Share reel</h2>
+            <button
+              type="button"
+              onClick={() => setShareReel(null)}
+              disabled={shareSending}
+              className="ml-auto grid h-9 w-9 place-items-center rounded-full bg-canvas text-muted disabled:opacity-50"
+              aria-label="Close share dialog"
+            >
+              <X size={17} />
+            </button>
+          </header>
+          <div className="max-h-[calc(80dvh-56px)] overflow-y-auto p-4">
+            <p className="mb-3 text-xs leading-5 text-muted">
+              Choose someone you follow. They’ll receive a link to @{shareReel.author_username}’s reel.
+            </p>
+            {shareError && <p role="alert" className="mb-3 rounded-xl bg-red-500/10 p-3 text-xs text-red-500">{shareError}</p>}
+            {shareLoading && <p className="py-6 text-center text-sm text-muted">Loading people…</p>}
+            {!shareLoading && shareUsers.length === 0 && !shareError && (
+              <p className="rounded-2xl border border-line/[0.08] p-5 text-center text-sm text-muted">Follow someone to start a conversation before sharing a reel.</p>
+            )}
+            {!shareLoading && shareUsers.map((person) => (
+              <button
+                type="button"
+                key={person.id}
+                onClick={() => setShareRecipientId(person.id)}
+                aria-pressed={shareRecipientId === person.id}
+                className={`mb-1 flex w-full items-center gap-3 rounded-2xl p-3 text-left transition ${shareRecipientId === person.id ? "bg-primary/10 ring-1 ring-primary/25" : "hover:bg-canvas/70"}`}
+              >
+                <ProfileAvatar name={person.full_name} avatarUrl={person.avatar_url} size="sm" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-bold">{person.full_name}</span>
+                  <span className="block truncate text-xs text-muted">@{person.username}</span>
+                </span>
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => void sendReelToMessage()}
+              disabled={shareLoading || shareSending || shareRecipientId === null}
+              className="mt-4 h-11 w-full rounded-xl bg-primary text-sm font-bold text-white disabled:opacity-50"
+            >
+              {shareSending ? "Sending…" : "Send reel"}
+            </button>
+          </div>
+        </section>
+      </div>
+    )}
+    {shareFeedback && (
+      <div role="status" className="fixed bottom-20 left-1/2 z-[110] flex -translate-x-1/2 items-center gap-3 rounded-full border border-line/[0.10] bg-surface px-4 py-2 text-sm shadow-xl">
+        {shareFeedback}
+        <button type="button" onClick={() => setShareFeedback("")} aria-label="Dismiss share status" className="grid h-6 w-6 place-items-center rounded-full text-muted hover:bg-elevated"><X size={14} /></button>
+      </div>
+    )}
+    </>
   );
 }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { Camera, Clapperboard, Grid2X2, Link as LinkIcon, MessageCircle, Pencil, Settings, Users, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { useAuth } from "@/auth/useAuth";
@@ -13,6 +13,7 @@ type ConnectionType = "followers" | "following";
 export function ProfilePage() {
   const { username: routeUsername } = useParams();
   const { user, setAuthenticatedUser } = useAuth();
+  const navigate = useNavigate();
   const avatarInput = useRef<HTMLInputElement>(null);
   const username = routeUsername || user?.username || "";
   const [profile, setProfile] = useState<SocialProfile | null>(null);
@@ -22,6 +23,7 @@ export function ProfilePage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [editOpen, setEditOpen] = useState(false);
+  const [editedUsername, setEditedUsername] = useState("");
   const [fullName, setFullName] = useState("");
   const [bio, setBio] = useState("");
   const [website, setWebsite] = useState("");
@@ -43,6 +45,7 @@ export function ProfilePage() {
         if (!active) return;
         setProfile(loadedProfile);
         setPosts(profilePosts);
+        setEditedUsername(loadedProfile.username);
         setFullName(loadedProfile.full_name);
         setBio(loadedProfile.bio || "");
         setWebsite(loadedProfile.website || "");
@@ -100,10 +103,18 @@ export function ProfilePage() {
     setSaving(true);
     setError("");
     try {
-      const { profile: updated } = await socialApi.updateProfile({ full_name: fullName.trim(), bio: bio.trim(), website: website.trim() });
+      const { profile: updated } = await socialApi.updateProfile({
+        username: editedUsername.trim(),
+        full_name: fullName.trim(),
+        bio: bio.trim(),
+        website: website.trim(),
+      });
       setProfile(updated);
-      if (user) setAuthenticatedUser({ ...user, full_name: updated.full_name });
+      if (user) setAuthenticatedUser({ ...user, username: updated.username, full_name: updated.full_name });
       setEditOpen(false);
+      if (updated.username !== username) {
+        navigate(`/profile/${encodeURIComponent(updated.username)}`, { replace: true });
+      }
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not save your profile.");
     } finally {
@@ -131,14 +142,19 @@ export function ProfilePage() {
     if (!profile || followBusy) return;
     setFollowBusy(true);
     setError("");
+    const wasFollowing = profile.is_following;
     try {
-      const result = profile.is_following
+      const result = profile.is_following || profile.follow_requested
         ? await socialApi.unfollowUser(profile.id)
         : await socialApi.followUser(profile.id);
       setProfile((current) => current ? {
         ...current,
         is_following: result.following,
-        follower_count: Math.max(0, current.follower_count + (result.following ? 1 : -1)),
+        follow_requested: result.requested,
+        follower_count: Math.max(
+          0,
+          current.follower_count + (result.following ? 1 : wasFollowing ? -1 : 0),
+        ),
       } : current);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not update follow status.");
@@ -199,7 +215,7 @@ export function ProfilePage() {
               <button onClick={() => setEditOpen(true)} className="flex h-11 flex-1 items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-primary to-secondary text-sm font-extrabold text-white shadow-[0_8px_24px_rgba(118,87,245,0.22)] transition hover:brightness-110"><Pencil size={15} />Edit profile</button>
             ) : (
               <>
-                <button onClick={() => void toggleFollow()} disabled={followBusy} aria-pressed={profile.is_following} className={`h-11 flex-1 rounded-2xl text-sm font-extrabold transition disabled:opacity-60 ${profile.is_following ? "border border-primary/25 bg-primary/10 text-secondary hover:bg-primary/15" : "bg-gradient-to-r from-primary to-secondary text-white shadow-[0_8px_24px_rgba(118,87,245,0.2)] hover:brightness-110"}`}>{followBusy ? "Please wait…" : profile.is_following ? "Following" : "Follow"}</button>
+                <button onClick={() => void toggleFollow()} disabled={followBusy} aria-pressed={profile.is_following || profile.follow_requested} className={`h-11 flex-1 rounded-2xl text-sm font-extrabold transition disabled:opacity-60 ${profile.is_following || profile.follow_requested ? "border border-primary/25 bg-primary/10 text-secondary hover:bg-primary/15" : "bg-gradient-to-r from-primary to-secondary text-white shadow-[0_8px_24px_rgba(118,87,245,0.2)] hover:brightness-110"}`}>{followBusy ? "Please wait…" : profile.is_following ? "Following" : profile.follow_requested ? "Requested" : "Follow"}</button>
                 {profile.is_following && <Link to={`/messages?userId=${profile.id}`} className="flex h-11 flex-1 items-center justify-center gap-2 rounded-2xl border border-line/[0.10] bg-canvas/60 text-sm font-bold transition hover:border-primary/30 hover:bg-primary/[0.08]"><MessageCircle size={16} /> Message</Link>}
               </>
             )}
@@ -257,6 +273,7 @@ export function ProfilePage() {
         <div className="fixed inset-0 z-[90] grid place-items-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-labelledby="edit-profile-title">
           <form onSubmit={(event) => void saveProfile(event)} className="w-full max-w-md rounded-[24px] bg-canvas p-5 shadow-2xl">
             <div className="mb-5 flex items-center"><h2 id="edit-profile-title" className="text-lg font-extrabold">Edit profile</h2><button type="button" onClick={() => setEditOpen(false)} className="ml-auto grid h-9 w-9 place-items-center rounded-full bg-surface" aria-label="Close"><X size={18} /></button></div>
+            <label className="mb-4 block text-xs font-bold">Username<input value={editedUsername} onChange={(event) => setEditedUsername(event.target.value)} maxLength={30} minLength={3} pattern="[A-Za-z0-9][A-Za-z0-9._]{1,28}[A-Za-z0-9]" autoComplete="username" required className="mt-2 h-11 w-full rounded-xl border border-line/[0.10] bg-surface px-3 text-sm outline-none" /></label>
             <label className="mb-4 block text-xs font-bold">Name<input value={fullName} onChange={(event) => setFullName(event.target.value)} maxLength={80} required className="mt-2 h-11 w-full rounded-xl border border-line/[0.10] bg-surface px-3 text-sm outline-none" /></label>
             <label className="mb-4 block text-xs font-bold">Bio<textarea value={bio} onChange={(event) => setBio(event.target.value)} maxLength={300} rows={3} className="mt-2 w-full rounded-xl border border-line/[0.10] bg-surface p-3 text-sm outline-none" /></label>
             <label className="mb-5 block text-xs font-bold">Website<input value={website} onChange={(event) => setWebsite(event.target.value)} maxLength={200} className="mt-2 h-11 w-full rounded-xl border border-line/[0.10] bg-surface px-3 text-sm outline-none" placeholder="https://example.com" /></label>

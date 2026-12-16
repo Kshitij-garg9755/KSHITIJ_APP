@@ -5,7 +5,12 @@ import { Link } from "react-router-dom";
 import { socialApi, type PostComment, type SocialPost } from "@/social/api";
 import { PostDeleteButton } from "@/social/PostDeleteButton";
 
-export function PostActions({ post, dark = false, onDeleted }: { post: SocialPost; dark?: boolean; onDeleted?: () => void }) {
+export function PostActions({ post, dark = false, onDeleted, onShareToMessages }: {
+  post: SocialPost;
+  dark?: boolean;
+  onDeleted?: () => void;
+  onShareToMessages?: () => void;
+}) {
   const [liked, setLiked] = useState(post.liked_by_me);
   const [likeCount, setLikeCount] = useState(post.like_count);
   const [commentCount, setCommentCount] = useState(post.comment_count);
@@ -101,6 +106,11 @@ export function PostActions({ post, dark = false, onDeleted }: { post: SocialPos
         <button type="button" onClick={() => void sharePost()} className={dark ? "text-white" : "text-ink"} aria-label="Share post">
           <Send size={21} />
         </button>
+        {onShareToMessages && (
+          <button type="button" onClick={onShareToMessages} className={dark ? "text-white" : "text-ink"} aria-label="Share in messages">
+            <MessageCircle size={21} />
+          </button>
+        )}
         <PostDeleteButton post={post} dark={dark} onDeleted={onDeleted} />
       </div>
 

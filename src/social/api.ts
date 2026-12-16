@@ -27,6 +27,8 @@ export type MessageUser = {
 export type SocialUser = MessageUser & {
   bio?: string;
   is_following?: boolean;
+  follow_requested?: boolean;
+  follow_request_pending?: boolean;
 };
 
 export type SocialProfile = SocialUser & {
@@ -106,10 +108,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const socialApi = {
-  listPosts: (kind?: "post" | "reel", authorId?: number) => {
+  listPosts: (kind?: "post" | "reel", authorId?: number, postId?: number) => {
     const query = new URLSearchParams();
     if (kind) query.set("kind", kind);
     if (authorId) query.set("author_id", String(authorId));
+    if (postId) query.set("post_id", String(postId));
     const suffix = query.size ? `?${query.toString()}` : "";
     return request<{ posts: SocialPost[] }>(`/posts${suffix}`);
   },
@@ -131,6 +134,8 @@ export const socialApi = {
     request<{ deleted: boolean; scope: "me" }>(`/messages/${messageId}/for-me`, { method: "DELETE" }),
   deleteMessageForEveryone: (messageId: number) =>
     request<{ deleted: boolean; scope: "everyone" }>(`/messages/${messageId}`, { method: "DELETE" }),
+  deleteConversationForMe: (otherUserId: number) =>
+    request<{ deleted: boolean; scope: "me" }>(`/messages/conversations/${otherUserId}`, { method: "DELETE" }),
   sendMessage: (recipientId: number, body: string) =>
     request<{ message: DirectMessage }>("/messages", {
       method: "POST",
@@ -150,7 +155,7 @@ export const socialApi = {
   },
   getProfile: (username: string) =>
     request<{ profile: SocialProfile }>(`/profiles/${encodeURIComponent(username)}`),
-  updateProfile: (input: { full_name?: string; bio?: string; website?: string }) =>
+  updateProfile: (input: { username?: string; full_name?: string; bio?: string; website?: string }) =>
     request<{ profile: SocialProfile }>("/me/profile", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -164,9 +169,13 @@ export const socialApi = {
   listConnections: (username: string, type: "followers" | "following") =>
     request<{ users: SocialUser[] }>(`/profiles/${encodeURIComponent(username)}/${type}`),
   followUser: (userId: number) =>
-    request<{ following: boolean }>(`/users/${userId}/follow`, { method: "POST" }),
+    request<{ following: boolean; requested: boolean }>(`/users/${userId}/follow`, { method: "POST" }),
   unfollowUser: (userId: number) =>
-    request<{ following: boolean }>(`/users/${userId}/follow`, { method: "DELETE" }),
+    request<{ following: boolean; requested: boolean }>(`/users/${userId}/follow`, { method: "DELETE" }),
+  acceptFollowRequest: (requesterId: number) =>
+    request<{ following: boolean; accepted: boolean }>(`/follow-requests/${requesterId}/accept`, { method: "POST" }),
+  rejectFollowRequest: (requesterId: number) =>
+    request<{ rejected: boolean }>(`/follow-requests/${requesterId}/reject`, { method: "POST" }),
   listStories: () => request<{ stories: Story[] }>("/stories"),
   createStory: (file: File, caption = "") => {
     const body = new FormData();
@@ -208,6 +217,8 @@ export const socialApi = {
     request<{ read: boolean }>(`/notifications/${notificationId}/read`, { method: "PATCH" }),
   markAllNotificationsRead: () =>
     request<{ read: boolean }>("/notifications/read-all", { method: "PATCH" }),
+  deleteNotification: (notificationId: number) =>
+    request<{ deleted: boolean }>(`/notifications/${notificationId}`, { method: "DELETE" }),
   registerPushToken: (token: string) =>
     request<{ registered: boolean; push_enabled: boolean }>("/push-tokens", {
       method: "POST",
