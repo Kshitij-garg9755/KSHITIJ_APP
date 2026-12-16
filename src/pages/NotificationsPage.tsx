@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { Heart, MessageCircle, UserPlus } from "lucide-react";
+import { Heart, Mail, MessageCircle, UserPlus } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { socialApi, type SocialNotification } from "@/social/api";
 import { formatRelativeTime } from "@/social/formatRelativeTime";
 
-type NotificationFilter = "All" | "Follows" | "Likes" | "Comments";
-const kindByFilter = { Follows: "follow", Likes: "like", Comments: "comment" } as const;
+type NotificationFilter = "All" | "Follows" | "Likes" | "Comments" | "Messages";
+const kindByFilter = { Follows: "follow", Likes: "like", Comments: "comment", Messages: "message" } as const;
 
 export function NotificationsPage() {
   const [notifications, setNotifications] = useState<SocialNotification[]>([]);
@@ -17,18 +17,30 @@ export function NotificationsPage() {
 
   useEffect(() => {
     let active = true;
-    socialApi.listNotifications()
-      .then(({ notifications: loaded }) => {
-        if (active) setNotifications(loaded);
-      })
-      .catch((requestError: unknown) => {
-        if (active) setError(requestError instanceof Error ? requestError.message : "Could not load notifications.");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    const refreshNotifications = () => {
+      if (document.visibilityState !== "visible") return;
+      socialApi.listNotifications()
+        .then(({ notifications: loaded }) => {
+          if (active) {
+            setNotifications(loaded);
+            setError("");
+          }
+        })
+        .catch((requestError: unknown) => {
+          if (active) setError(requestError instanceof Error ? requestError.message : "Could not load notifications.");
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+    };
+
+    refreshNotifications();
+    const timer = window.setInterval(refreshNotifications, 15_000);
+    document.addEventListener("visibilitychange", refreshNotifications);
     return () => {
       active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshNotifications);
     };
   }, []);
 
@@ -45,6 +57,7 @@ export function NotificationsPage() {
     try {
       await socialApi.markNotificationRead(id);
       setNotifications((items) => items.map((item) => item.id === id ? { ...item, read: true } : item));
+      window.dispatchEvent(new Event("notifications:updated"));
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not mark notification as read.");
     } finally {
@@ -57,6 +70,7 @@ export function NotificationsPage() {
     try {
       await socialApi.markAllNotificationsRead();
       setNotifications((items) => items.map((item) => ({ ...item, read: true })));
+      window.dispatchEvent(new Event("notifications:updated"));
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not mark notifications as read.");
     }
@@ -70,16 +84,18 @@ export function NotificationsPage() {
       </header>
       {error && <p role="alert" className="mb-4 rounded-2xl bg-red-500/10 p-4 text-sm text-red-500">{error}</p>}
       <div className="no-scrollbar mb-5 flex gap-2 overflow-x-auto">
-        {(["All", "Follows", "Likes", "Comments"] as const).map((item) => (
+        {(["All", "Follows", "Likes", "Comments", "Messages"] as const).map((item) => (
           <button key={item} onClick={() => setFilter(item)} className={`h-9 shrink-0 rounded-full px-4 text-sm font-bold ${filter === item ? "bg-primary text-white" : "border border-line/[0.10] text-muted"}`}>{item}</button>
         ))}
       </div>
       <section className="overflow-hidden rounded-[20px] border border-line/[0.08] bg-surface" aria-label="Your notifications">
         {loading && <p className="p-8 text-center text-sm text-muted">Loading notifications…</p>}
         {!loading && filtered.map((item) => {
-          const Icon = item.kind === "follow" ? UserPlus : item.kind === "like" ? Heart : MessageCircle;
-          const detail = item.kind === "follow" ? "started following you" : item.kind === "like" ? "liked your post" : "commented on your post";
-          const href = item.post_id ? `/?post=${item.post_id}` : `/profile/${encodeURIComponent(item.actor.username)}`;
+          const Icon = item.kind === "follow" ? UserPlus : item.kind === "like" ? Heart : item.kind === "message" ? Mail : MessageCircle;
+          const detail = item.kind === "follow" ? "started following you" : item.kind === "like" ? "liked your post" : item.kind === "message" ? "sent you a message" : "commented on your post";
+          const href = item.kind === "message" && item.actor.is_following
+            ? `/messages?userId=${item.actor.id}`
+            : item.post_id ? `/?post=${item.post_id}` : `/profile/${encodeURIComponent(item.actor.username)}`;
           return (
             <Link key={item.id} to={href} onClick={() => void markRead(item.id)} className={`flex items-center border-b border-line/[0.07] px-4 py-4 last:border-0 ${item.read ? "opacity-70" : "bg-primary/[0.035]"}`}>
               <span className="relative shrink-0">

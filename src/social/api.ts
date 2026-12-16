@@ -1,3 +1,5 @@
+import { apiRequestUrl, fetchApiRequest, parseApiResponse } from "@/utils/apiUrl";
+
 export type SocialPost = {
   id: number;
   author_id: number;
@@ -72,7 +74,7 @@ export type StoryComment = {
 
 export type SocialNotification = {
   id: number;
-  kind: "follow" | "like" | "comment";
+  kind: "follow" | "like" | "comment" | "message";
   post_id: number | null;
   created_at: number;
   read: boolean;
@@ -90,7 +92,7 @@ export type DirectMessage = {
 };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api${path}`, {
+  const response = await fetchApiRequest(apiRequestUrl(path), {
     ...init,
     credentials: "include",
   });
@@ -100,7 +102,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(body?.detail || "The request could not be completed.");
   }
 
-  return (await response.json()) as T;
+  return parseApiResponse<T>(response);
 }
 
 export const socialApi = {
@@ -201,9 +203,21 @@ export const socialApi = {
   deletePost: (postId: number) =>
     request<{ deleted: boolean }>(`/posts/${postId}`, { method: "DELETE" }),
   listNotifications: () =>
-    request<{ notifications: SocialNotification[] }>("/notifications"),
+    request<{ notifications: SocialNotification[]; unread_count: number }>("/notifications"),
   markNotificationRead: (notificationId: number) =>
     request<{ read: boolean }>(`/notifications/${notificationId}/read`, { method: "PATCH" }),
   markAllNotificationsRead: () =>
     request<{ read: boolean }>("/notifications/read-all", { method: "PATCH" }),
+  registerPushToken: (token: string) =>
+    request<{ registered: boolean; push_enabled: boolean }>("/push-tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    }),
+  unregisterPushToken: (token: string) =>
+    request<{ removed: boolean }>("/push-tokens", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    }),
 };

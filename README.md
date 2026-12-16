@@ -24,7 +24,8 @@ For the optional Render free demo deployment and a public-URL Android debug APK,
 - Likes and comments are persisted and generate notifications for the post owner. Sharing uses the browser's native share sheet where supported, otherwise it copies a link.
 - Stories accept image/video media, are visible to the owner and followed users, and stop appearing after 24 hours. Expired records/media are cleaned when the stories endpoint is read.
 - Profiles and posts are public to signed-in users; private accounts, follow requests, bookmarks, mentions, and per-post privacy controls are not implemented.
-- Authenticated `GET /api/messages/users`, `GET /api/messages?with_user_id=<id>`, and `POST /api/messages` provide persistent one-to-one text messages. The browser refreshes the active conversation every three seconds; WebSockets, groups, attachments, and read receipts are not implemented.
+- Authenticated `GET /api/messages/users`, `GET /api/messages?with_user_id=<id>`, and `POST /api/messages` provide persistent one-to-one messages. Only users the signed-in account follows appear in the inbox or can be messaged. The browser refreshes the active conversation every three seconds; WebSockets, groups, and read receipts are not implemented.
+- The in-app Notifications page includes follow, like, comment, and message activity, refreshes while open, and shows an unread badge. Android system push notifications require Firebase project configuration.
 - The database remains SQLite and is initialized additively on backend startup. This MVP is for a single self-hosted instance, not Instagram-scale traffic or multi-host deployment.
 
 ## Setup

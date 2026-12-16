@@ -44,6 +44,7 @@ export function MessengerPage() {
         const requestedUser = availableUsers.find((item) => item.id === initialRecipientId);
         setSelectedId((current) => current ?? requestedUser?.id ?? availableUsers[0]?.id ?? null);
         if (requestedUser) setMobileChat(true);
+        else if (initialRecipientId) setSearchParams({}, { replace: true });
       })
       .catch((requestError: unknown) => {
         if (active) setError(requestError instanceof Error ? requestError.message : "Could not load accounts.");
@@ -54,7 +55,7 @@ export function MessengerPage() {
     return () => {
       active = false;
     };
-  }, [initialRecipientId]);
+  }, [initialRecipientId, setSearchParams]);
 
   useEffect(() => {
     let active = true;
@@ -76,11 +77,24 @@ export function MessengerPage() {
   }, []);
 
   useEffect(() => {
+    if (loadingUsers || selectedId === null || users.some((item) => item.id === selectedId)) {
+      return;
+    }
+
+    const nextUser = users[0] ?? null;
+    setSelectedId(nextUser?.id ?? null);
+    setMobileChat(false);
+    setError("");
+    setSearchParams(nextUser ? { userId: String(nextUser.id) } : {}, { replace: true });
+  }, [loadingUsers, selectedId, setSearchParams, users]);
+
+  useEffect(() => {
     setOpenMessageMenu(null);
     setDeleteTarget(null);
     setDeleteMessageError("");
     if (selectedId === null) {
       setMessages([]);
+      setLoadingMessages(false);
       return;
     }
 

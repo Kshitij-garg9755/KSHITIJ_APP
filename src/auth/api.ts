@@ -1,3 +1,5 @@
+import { apiRequestUrl, fetchApiRequest, parseApiResponse } from "@/utils/apiUrl";
+
 export type AuthUser = {
   id: number;
   username: string;
@@ -9,7 +11,7 @@ export type AuthUser = {
 export type AuthResult = { user: AuthUser; username: string };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api${path}`, {
+  const response = await fetchApiRequest(apiRequestUrl(path), {
     ...init,
     credentials: "include",
     headers: {
@@ -19,12 +21,32 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { detail?: string } | null;
-    throw new Error(body?.detail || "Authentication request failed.");
+    const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
+    throw new Error(getErrorMessage(body?.detail) || "Authentication request failed.");
   }
 
   if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+  return parseApiResponse<T>(response);
+}
+
+function getErrorMessage(detail: unknown): string | undefined {
+  if (typeof detail === "string") {
+    return detail;
+  }
+
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item !== "object" || item === null || !("msg" in item)) {
+          return undefined;
+        }
+        return typeof item.msg === "string" ? item.msg : undefined;
+      })
+      .filter((message): message is string => message !== undefined);
+    return messages.length > 0 ? messages.join("; ") : undefined;
+  }
+
+  return undefined;
 }
 
 export const authApi = {

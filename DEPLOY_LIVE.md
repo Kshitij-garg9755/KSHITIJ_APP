@@ -27,11 +27,15 @@ If Render says the service name is already taken, change `name` in `render.yaml`
 
 ## Build an APK for the live website
 
-After deployment, set `CAPACITOR_SERVER_URL` to the exact HTTPS URL shown by Render (no trailing slash), then build:
+The APK bundles the frontend locally. API calls use Capacitor's native HTTP plugin, and media requests use Android's native network stack, so the app does not depend on WebView's DNS resolver. Set `VITE_API_BASE_URL` to the exact HTTPS origin shown by Render (no trailing slash), then build. Recipients do not need to change their phone DNS settings.
+
+Android push notifications also require a Firebase project. Add an Android app with package ID `com.kshitij.social`, place its `google-services.json` at `android\app\google-services.json`, and set the service-account JSON in Render as the `FIREBASE_SERVICE_ACCOUNT_JSON` environment variable. Keep the service-account key out of source control and chat. In-app notifications work without these Firebase settings; phone push delivery does not.
 
 ```powershell
 Set-Location C:\Users\admin\Desktop\Kshitij
-$env:CAPACITOR_SERVER_URL = "https://YOUR-SERVICE.onrender.com"
+$env:VITE_API_BASE_URL = "https://YOUR-SERVICE.onrender.com"
+Remove-Item Env:CAPACITOR_SERVER_URL -ErrorAction SilentlyContinue
+npm run build
 npx cap sync android
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
@@ -48,4 +52,4 @@ Send that APK to Android users. They must allow installing apps from the source 
 
 ## Local development remains unchanged
 
-For laptop development, use [RUN_GUIDE.md](./RUN_GUIDE.md). Do not set `CAPACITOR_SERVER_URL` when making a normal locally bundled APK; otherwise it will point at a remote URL.
+For laptop development, use [RUN_GUIDE.md](./RUN_GUIDE.md). Leave `VITE_API_BASE_URL` unset for a locally bundled Android APK.

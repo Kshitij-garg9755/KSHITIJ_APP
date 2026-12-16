@@ -200,7 +200,7 @@ export function ProfilePage() {
             ) : (
               <>
                 <button onClick={() => void toggleFollow()} disabled={followBusy} aria-pressed={profile.is_following} className={`h-11 flex-1 rounded-2xl text-sm font-extrabold transition disabled:opacity-60 ${profile.is_following ? "border border-primary/25 bg-primary/10 text-secondary hover:bg-primary/15" : "bg-gradient-to-r from-primary to-secondary text-white shadow-[0_8px_24px_rgba(118,87,245,0.2)] hover:brightness-110"}`}>{followBusy ? "Please wait…" : profile.is_following ? "Following" : "Follow"}</button>
-                <Link to={`/messages?userId=${profile.id}`} className="flex h-11 flex-1 items-center justify-center gap-2 rounded-2xl border border-line/[0.10] bg-canvas/60 text-sm font-bold transition hover:border-primary/30 hover:bg-primary/[0.08]"><MessageCircle size={16} /> Message</Link>
+                {profile.is_following && <Link to={`/messages?userId=${profile.id}`} className="flex h-11 flex-1 items-center justify-center gap-2 rounded-2xl border border-line/[0.10] bg-canvas/60 text-sm font-bold transition hover:border-primary/30 hover:bg-primary/[0.08]"><MessageCircle size={16} /> Message</Link>}
               </>
             )}
           </div>

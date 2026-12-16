@@ -169,6 +169,8 @@ class SocialApiTests(unittest.TestCase):
     def test_messages_persist_between_accounts_and_are_private_to_the_pair(self):
         sender = self.register(self.first, "first@gmail.com", "First Student")
         recipient = self.register(self.second, "second@gmail.com", "Second Student")
+        self.first.post(f"/api/users/{recipient['id']}/follow")
+        self.second.post(f"/api/users/{sender['id']}/follow")
 
         sent = self.first.post(
             "/api/messages",
@@ -178,12 +180,74 @@ class SocialApiTests(unittest.TestCase):
         incoming = self.second.get(f"/api/messages?with_user_id={sender['id']}")
         self.assertEqual(incoming.status_code, 200)
         self.assertEqual(incoming.json()["messages"][0]["body"], "Hello from the first account")
+        notification = self.second.get("/api/notifications").json()["notifications"][0]
+        self.assertEqual(notification["kind"], "message")
+        self.assertEqual(notification["actor"]["id"], sender["id"])
         self.assertEqual(self.first.get(f"/api/messages?with_user_id={recipient['id']}").json()["messages"][0]["id"], sent.json()["message"]["id"])
+
+    def test_message_contacts_and_sending_are_limited_to_followed_users(self):
+        self.register(self.first, "first@gmail.com", "First Student")
+        followed = self.register(self.second, "followed@gmail.com", "Followed Student")
+        self.first.post(f"/api/users/{followed['id']}/follow")
+
+        users = self.first.get("/api/messages/users").json()["users"]
+        self.assertEqual([item["id"] for item in users], [followed["id"]])
+
+        new_user = self.register(self.third, "new-user@gmail.com", "New Student")
+        users = self.first.get("/api/messages/users").json()["users"]
+        self.assertEqual([item["id"] for item in users], [followed["id"]])
+        self.assertEqual(
+            self.first.post(
+                "/api/messages",
+                json={"recipient_id": new_user["id"], "body": "Hello"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.first.get(f"/api/messages?with_user_id={new_user['id']}").status_code,
+            403,
+        )
+        self.assertEqual(
+            self.first.post(
+                "/api/messages/media",
+                data={"recipient_id": str(new_user["id"])},
+                files={"file": self.png_upload()},
+            ).status_code,
+            403,
+        )
+        self.first.delete(f"/api/users/{followed['id']}/follow")
+        self.assertEqual(self.first.get("/api/messages/users").json()["users"], [])
+        self.assertEqual(
+            self.first.get(f"/api/messages?with_user_id={followed['id']}").status_code,
+            403,
+        )
+
+    def test_push_tokens_are_bound_to_the_current_account_and_can_be_removed(self):
+        self.register(self.first, "first@gmail.com", "First Student")
+        self.register(self.second, "second@gmail.com", "Second Student")
+        token = f"fcm-test-token-{'x' * 24}"
+
+        registered = self.first.post("/api/push-tokens", json={"token": token})
+        self.assertEqual(registered.status_code, 200)
+        self.assertEqual(registered.json(), {"registered": True, "push_enabled": False})
+
+        transferred = self.second.post("/api/push-tokens", json={"token": token})
+        self.assertEqual(transferred.status_code, 200)
+        self.assertEqual(
+            self.first.request("DELETE", "/api/push-tokens", json={"token": token}).json(),
+            {"removed": False},
+        )
+        self.assertEqual(
+            self.second.request("DELETE", "/api/push-tokens", json={"token": token}).json(),
+            {"removed": True},
+        )
 
     def test_image_and_video_messages_persist_with_their_attachments(self):
         sender = self.register(self.first, "sender@gmail.com", "Message Sender")
         recipient = self.register(self.second, "recipient@gmail.com", "Message Recipient")
         self.register(self.third, "outsider@gmail.com", "Outsider")
+        self.first.post(f"/api/users/{recipient['id']}/follow")
+        self.second.post(f"/api/users/{sender['id']}/follow")
 
         image = self.first.post(
             "/api/messages/media",
@@ -217,6 +281,8 @@ class SocialApiTests(unittest.TestCase):
         sender = self.register(self.first, "sender@gmail.com", "Message Sender")
         recipient = self.register(self.second, "recipient@gmail.com", "Message Recipient")
         self.register(self.third, "outsider@gmail.com", "Outsider")
+        self.first.post(f"/api/users/{recipient['id']}/follow")
+        self.second.post(f"/api/users/{sender['id']}/follow")
 
         text_message = self.first.post(
             "/api/messages",
@@ -257,6 +323,7 @@ class SocialApiTests(unittest.TestCase):
     def test_presence_heartbeat_marks_users_online_until_stale(self):
         owner = self.register(self.first, "owner@gmail.com", "Presence Owner")
         other = self.register(self.second, "other@gmail.com", "Other User")
+        self.first.post(f"/api/users/{other['id']}/follow")
 
         users = self.first.get("/api/messages/users").json()["users"]
         self.assertFalse(next(item for item in users if item["id"] == other["id"])["is_online"])
@@ -305,6 +372,20 @@ class SocialApiTests(unittest.TestCase):
                 CREATE INDEX idx_messages_recipient_id ON messages(recipient_id, sender_id, id DESC);
                 INSERT INTO messages(sender_id, recipient_id, body, created_at)
                     VALUES (1, 2, 'Keep this message', 2);
+                CREATE TABLE notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    actor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK (kind IN ('follow', 'like', 'comment')),
+                    post_id INTEGER REFERENCES posts(id) ON DELETE CASCADE,
+                    created_at INTEGER NOT NULL,
+                    read_at INTEGER,
+                    CHECK (recipient_id <> actor_id)
+                );
+                CREATE INDEX idx_notifications_recipient_created
+                    ON notifications(recipient_id, created_at DESC, id DESC);
+                INSERT INTO notifications(recipient_id, actor_id, kind, created_at)
+                    VALUES (2, 1, 'follow', 3);
                 """
             )
 
@@ -324,6 +405,10 @@ class SocialApiTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT body FROM messages WHERE id = 1").fetchone()[0], "Keep this message")
             indexes = {row[1] for row in connection.execute("PRAGMA index_list(messages)")}
             self.assertIn("idx_messages_pair_id", indexes)
+            self.assertEqual(connection.execute("SELECT kind FROM notifications WHERE id = 1").fetchone()[0], "follow")
+            connection.execute(
+                "INSERT INTO notifications(recipient_id, actor_id, kind, created_at) VALUES (2, 1, 'message', 4)"
+            )
 
     def test_message_recipient_and_body_are_validated(self):
         user = self.register(self.first, "first@gmail.com", "First Student")
@@ -392,13 +477,17 @@ class SocialApiTests(unittest.TestCase):
         self.assertEqual(created_comment.json()["comment"]["body"], "Thoughtful comment")
         self.assertEqual(self.first.get(f"/api/posts/{post['id']}/comments").json()["comments"][0]["author_id"], liker["id"])
 
-        notifications = self.first.get("/api/notifications").json()["notifications"]
+        notification_response = self.first.get("/api/notifications").json()
+        notifications = notification_response["notifications"]
         self.assertEqual({item["kind"] for item in notifications}, {"like", "comment"})
+        self.assertEqual(notification_response["unread_count"], 2)
         notification_id = notifications[0]["id"]
         self.assertEqual(self.second.patch(f"/api/notifications/{notification_id}/read").status_code, 404)
         self.assertEqual(self.first.patch(f"/api/notifications/{notification_id}/read").json(), {"read": True})
         self.assertEqual(self.first.patch("/api/notifications/read-all").json(), {"read": True})
-        self.assertTrue(all(item["read"] for item in self.first.get("/api/notifications").json()["notifications"]))
+        read_notifications = self.first.get("/api/notifications").json()
+        self.assertEqual(read_notifications["unread_count"], 0)
+        self.assertTrue(all(item["read"] for item in read_notifications["notifications"]))
         unliked = self.second.delete(f"/api/posts/{post['id']}/likes")
         self.assertEqual(unliked.json(), {"liked": False, "like_count": 0})
         author_post = self.first.get("/api/posts").json()["posts"][0]
@@ -499,6 +588,10 @@ class SocialApiTests(unittest.TestCase):
         self.assertEqual(self.third.post("/api/stories/1/comments", json={"body": "Hello"}).status_code, 401)
         self.assertEqual(self.third.post("/api/presence/heartbeat").status_code, 401)
         self.assertEqual(self.third.delete("/api/presence").status_code, 401)
+        self.assertEqual(
+            self.third.post("/api/push-tokens", json={"token": f"fcm-test-token-{'x' * 24}"}).status_code,
+            401,
+        )
         self.assertEqual(self.third.delete("/api/messages/1/for-me").status_code, 401)
         self.assertEqual(self.third.delete("/api/messages/1").status_code, 401)
         self.assertEqual(

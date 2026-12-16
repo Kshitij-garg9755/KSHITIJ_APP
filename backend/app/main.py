@@ -4,10 +4,12 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -28,6 +30,8 @@ EMAIL_PATTERN = re.compile(r"^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@gmail\.com$", re.IGN
 USERNAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9._]{1,28}[a-z0-9])$")
 PASSWORD_HASHER = PasswordHasher()
 DUMMY_PASSWORD_HASH = PASSWORD_HASHER.hash(secrets.token_urlsafe(32))
+LOGGER = logging.getLogger(__name__)
+FIREBASE_APP_LOCK = threading.Lock()
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_VIDEO_BYTES = 100 * 1024 * 1024
 MAX_MESSAGE_LENGTH = 2000
@@ -50,6 +54,7 @@ class Settings:
     jwt_ttl_seconds: int
     cors_origins: tuple[str, ...]
     media_storage_path: str = ""
+    firebase_service_account_json: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -75,6 +80,7 @@ class Settings:
                 if origin.strip()
             ),
             media_storage_path=media_storage_path,
+            firebase_service_account_json=os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip(),
         )
 
     def validate(self) -> None:
@@ -142,6 +148,18 @@ class MessageCreate(BaseModel):
         normalized = value.strip()
         if not normalized:
             raise ValueError("Message cannot be empty")
+        return normalized
+
+
+class PushTokenRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=4096)
+
+    @field_validator("token")
+    @classmethod
+    def normalize_token(cls, value: str) -> str:
+        normalized = value.strip()
+        if len(normalized) < 20:
+            raise ValueError("Invalid push token")
         return normalized
 
 
@@ -320,7 +338,7 @@ def _initialize_database(database_path: str) -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 actor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                kind TEXT NOT NULL CHECK (kind IN ('follow', 'like', 'comment')),
+                kind TEXT NOT NULL CHECK (kind IN ('follow', 'like', 'comment', 'message')),
                 post_id INTEGER REFERENCES posts(id) ON DELETE CASCADE,
                 created_at INTEGER NOT NULL,
                 read_at INTEGER,
@@ -328,6 +346,13 @@ def _initialize_database(database_path: str) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created
                 ON notifications(recipient_id, created_at DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS push_tokens (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_push_tokens_user
+                ON push_tokens(user_id);
             CREATE TABLE IF NOT EXISTS stories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -357,6 +382,39 @@ def _initialize_database(database_path: str) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_story_comments_story_id
                 ON story_comments(story_id, id DESC);
+            """
+        )
+        notification_schema = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notifications'"
+        ).fetchone()
+        if notification_schema is not None and "'message'" not in notification_schema["sql"]:
+            connection.execute("ALTER TABLE notifications RENAME TO notifications_legacy")
+            connection.execute(
+                """
+                CREATE TABLE notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    actor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK (kind IN ('follow', 'like', 'comment', 'message')),
+                    post_id INTEGER REFERENCES posts(id) ON DELETE CASCADE,
+                    created_at INTEGER NOT NULL,
+                    read_at INTEGER,
+                    CHECK (recipient_id <> actor_id)
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO notifications(id, recipient_id, actor_id, kind, post_id, created_at, read_at)
+                SELECT id, recipient_id, actor_id, kind, post_id, created_at, read_at
+                FROM notifications_legacy
+                """
+            )
+            connection.execute("DROP TABLE notifications_legacy")
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created
+            ON notifications(recipient_id, created_at DESC, id DESC)
             """
         )
         message_columns = {
@@ -656,7 +714,7 @@ def _create_notification(
     kind: str,
     created_at: int,
     post_id: int | None = None,
-) -> None:
+) -> bool:
     if recipient_id != actor_id:
         connection.execute(
             """
@@ -665,6 +723,98 @@ def _create_notification(
             """,
             (recipient_id, actor_id, kind, post_id, created_at),
         )
+        return True
+    return False
+
+
+def _send_push_notification(
+    settings: Settings,
+    recipient_id: int,
+    actor_id: int,
+    kind: str,
+    post_id: int | None = None,
+) -> None:
+    if not settings.firebase_service_account_json:
+        return
+
+    try:
+        from firebase_admin import credentials, get_app, initialize_app, messaging
+        from firebase_admin.exceptions import FirebaseError
+
+        service_account = json.loads(settings.firebase_service_account_json)
+        with FIREBASE_APP_LOCK:
+            try:
+                firebase_app = get_app("kshitij")
+            except ValueError:
+                firebase_app = initialize_app(
+                    credentials.Certificate(service_account),
+                    name="kshitij",
+                )
+    except (json.JSONDecodeError, ValueError):
+        LOGGER.exception("Firebase push credentials are invalid.")
+        return
+
+    try:
+        with _database_connection(settings.database_path) as connection:
+            tokens = connection.execute(
+                "SELECT token FROM push_tokens WHERE user_id = ?", (recipient_id,)
+            ).fetchall()
+            actor = connection.execute(
+                "SELECT username, full_name FROM users WHERE id = ?", (actor_id,)
+            ).fetchone()
+            follows_actor = connection.execute(
+                "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
+                (recipient_id, actor_id),
+            ).fetchone() is not None
+    except sqlite3.Error:
+        LOGGER.exception("Could not load push notification recipients.")
+        return
+
+    if not tokens or actor is None:
+        return
+
+    actor_name = actor["full_name"]
+    if kind == "message":
+        title, body = "New message", f"{actor_name} sent you a message."
+    elif kind == "like":
+        title, body = "New like", f"{actor_name} liked your post."
+    elif kind == "comment":
+        title, body = "New comment", f"{actor_name} commented on your post."
+    else:
+        title, body = "New follower", f"{actor_name} started following you."
+
+    if kind == "message" and follows_actor:
+        href = f"/messages?userId={actor_id}"
+    elif kind == "like" or kind == "comment":
+        href = f"/?post={post_id}"
+    else:
+        href = f"/profile/{actor['username']}"
+    data = {"kind": kind, "actor_id": str(actor_id), "href": href}
+    if post_id is not None:
+        data["post_id"] = str(post_id)
+
+    for row in tokens:
+        try:
+            messaging.send(
+                messaging.Message(
+                    token=row["token"],
+                    notification=messaging.Notification(title=title, body=body),
+                    data=data,
+                    android=messaging.AndroidConfig(
+                        priority="high",
+                        notification=messaging.AndroidNotification(channel_id="kshitij_activity"),
+                    ),
+                ),
+                app=firebase_app,
+            )
+        except messaging.UnregisteredError:
+            try:
+                with _database_connection(settings.database_path) as connection:
+                    connection.execute("DELETE FROM push_tokens WHERE token = ?", (row["token"],))
+            except sqlite3.Error:
+                LOGGER.exception("Could not remove an expired push token.")
+        except FirebaseError:
+            LOGGER.exception("Could not deliver a Firebase push notification.")
 
 
 def _cleanup_expired_stories(settings: Settings, now: int) -> None:
@@ -933,9 +1083,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "INSERT OR IGNORE INTO follows(follower_id, followed_id, created_at) VALUES (?, ?, ?)",
                 (user["id"], target_user_id, now),
             ).rowcount
+            should_notify = False
             if inserted:
-                _create_notification(connection, target_user_id, user["id"], "follow", now)
+                should_notify = _create_notification(connection, target_user_id, user["id"], "follow", now)
             connection.commit()
+        if should_notify:
+            _send_push_notification(config, target_user_id, user["id"], "follow")
         return {"following": True}
 
     @app.delete("/api/users/{target_user_id}/follow")
@@ -956,6 +1109,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rows = connection.execute(
                 """
                 SELECT n.id, n.kind, n.post_id, n.created_at, n.read_at,
+                       EXISTS(
+                           SELECT 1 FROM follows
+                           WHERE follower_id = ? AND followed_id = actor.id
+                       ) AS actor_is_following,
                        actor.id AS actor_id, actor.username AS actor_username,
                        actor.full_name AS actor_name, p.avatar_media_id
                 FROM notifications n
@@ -964,8 +1121,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 WHERE n.recipient_id = ?
                 ORDER BY n.id DESC LIMIT ?
                 """,
-                (user["id"], limit),
+                (user["id"], user["id"], limit),
             ).fetchall()
+            unread_count = connection.execute(
+                "SELECT COUNT(*) FROM notifications WHERE recipient_id = ? AND read_at IS NULL",
+                (user["id"],),
+            ).fetchone()[0]
         return {
             "notifications": [
                 {
@@ -979,10 +1140,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "username": row["actor_username"],
                         "full_name": row["actor_name"],
                         "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                        "is_following": bool(row["actor_is_following"]),
                     },
                 }
                 for row in rows
-            ]
+            ],
+            "unread_count": unread_count,
         }
 
     @app.patch("/api/notifications/{notification_id}/read")
@@ -1473,12 +1636,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "INSERT OR IGNORE INTO post_likes(post_id, user_id, created_at) VALUES (?, ?, ?)",
                 (post_id, user["id"], now),
             ).rowcount
+            should_notify = False
             if inserted:
-                _create_notification(connection, post["author_id"], user["id"], "like", now, post_id)
+                should_notify = _create_notification(
+                    connection, post["author_id"], user["id"], "like", now, post_id
+                )
             like_count = connection.execute(
                 "SELECT COUNT(*) FROM post_likes WHERE post_id = ?", (post_id,)
             ).fetchone()[0]
             connection.commit()
+        if should_notify:
+            _send_push_notification(config, post["author_id"], user["id"], "like", post_id)
         return {"liked": True, "like_count": like_count}
 
     @app.delete("/api/posts/{post_id}/likes")
@@ -1537,7 +1705,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "INSERT INTO comments(post_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
                 (post_id, user["id"], payload.body, now),
             )
-            _create_notification(connection, post["author_id"], user["id"], "comment", now, post_id)
+            should_notify = _create_notification(
+                connection, post["author_id"], user["id"], "comment", now, post_id
+            )
             comment = {
                 "id": cursor.lastrowid,
                 "post_id": post_id,
@@ -1548,6 +1718,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "created_at": now,
             }
             connection.commit()
+        if should_notify:
+            _send_push_notification(config, post["author_id"], user["id"], "comment", post_id)
         return {"comment": comment}
 
     @app.get("/api/media/{media_id}")
@@ -1603,6 +1775,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             connection.execute("DELETE FROM user_presence WHERE user_id = ?", (user["id"],))
         return {"online": False}
 
+    @app.post("/api/push-tokens")
+    def register_push_token(payload: PushTokenRequest, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO push_tokens(token, user_id, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(token) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    updated_at = excluded.updated_at
+                """,
+                (payload.token, user["id"], int(time.time())),
+            )
+        return {
+            "registered": True,
+            "push_enabled": bool(config.firebase_service_account_json),
+        }
+
+    @app.delete("/api/push-tokens")
+    def unregister_push_token(payload: PushTokenRequest, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            result = connection.execute(
+                "DELETE FROM push_tokens WHERE token = ? AND user_id = ?",
+                (payload.token, user["id"]),
+            )
+        return {"removed": result.rowcount > 0}
+
+    @app.post("/api/push-tokens")
+    def register_push_token(payload: PushTokenRequest, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO push_tokens(token, user_id, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(token) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    updated_at = excluded.updated_at
+                """,
+                (payload.token, user["id"], int(time.time())),
+            )
+        return {
+            "registered": True,
+            "push_enabled": bool(config.firebase_service_account_json),
+        }
+
+    @app.delete("/api/push-tokens")
+    def unregister_push_token(payload: PushTokenRequest, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            result = connection.execute(
+                "DELETE FROM push_tokens WHERE token = ? AND user_id = ?",
+                (payload.token, user["id"]),
+            )
+        return {"removed": result.rowcount > 0}
+
     @app.get("/api/messages/users")
     def list_message_users(user: dict = Depends(current_user)):
         online_since = int(time.time()) - 60
@@ -1611,9 +1835,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """
                 SELECT u.id, u.username, u.full_name, p.avatar_media_id,
                        CASE WHEN up.last_seen_at >= ? THEN 1 ELSE 0 END AS is_online
-                FROM users u LEFT JOIN profiles p ON p.user_id = u.id
+                FROM follows f
+                JOIN users u ON u.id = f.followed_id
+                LEFT JOIN profiles p ON p.user_id = u.id
                 LEFT JOIN user_presence up ON up.user_id = u.id
-                WHERE u.id <> ?
+                WHERE f.follower_id = ?
                 ORDER BY u.full_name COLLATE NOCASE LIMIT 500
                 """,
                 (online_since, user["id"]),
@@ -1640,6 +1866,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if with_user_id == user["id"]:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Cannot message yourself")
         with _database_connection(config.database_path) as connection:
+            follows_recipient = connection.execute(
+                "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
+                (user["id"], with_user_id),
+            ).fetchone()
+            if follows_recipient is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Follow this user before viewing messages",
+                )
             rows = connection.execute(
                 """
                 SELECT m.id, m.sender_id, m.recipient_id, m.body, m.created_at,
@@ -1743,6 +1978,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if recipient is None:
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
+            follows_recipient = connection.execute(
+                "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
+                (user["id"], payload.recipient_id),
+            ).fetchone()
+            if follows_recipient is None:
+                connection.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Follow this user before sending messages",
+                )
             if not _allow_rate(
                 connection, config.auth_hash_secret, "message-send-user", str(user["id"]), now, 60, 60
             ):
@@ -1761,7 +2006,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "media_url": None,
                 "media_type": None,
             }
+            _create_notification(connection, payload.recipient_id, user["id"], "message", now)
             connection.commit()
+        _send_push_notification(config, payload.recipient_id, user["id"], "message")
         return {"message": message}
 
     @app.post("/api/messages/media", status_code=status.HTTP_201_CREATED)
@@ -1784,6 +2031,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if recipient is None:
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
+            follows_recipient = connection.execute(
+                "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
+                (user["id"], recipient_id),
+            ).fetchone()
+            if follows_recipient is None:
+                connection.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Follow this user before sending messages",
+                )
             if not _allow_rate(
                 connection, config.auth_hash_secret, "message-send-user", str(user["id"]), now, 60, 60
             ):
@@ -1801,6 +2058,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if connection.execute("SELECT id FROM users WHERE id = ?", (recipient_id,)).fetchone() is None:
                     connection.rollback()
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
+                follows_recipient = connection.execute(
+                    "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
+                    (user["id"], recipient_id),
+                ).fetchone()
+                if follows_recipient is None:
+                    connection.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Follow this user before sending messages",
+                    )
                 connection.execute(
                     """
                     INSERT INTO media_assets(id, owner_id, storage_name, content_type, byte_size, created_at)
@@ -1815,8 +2082,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     """,
                     (user["id"], recipient_id, body, stored_media[0], now),
                 )
+                _create_notification(connection, recipient_id, user["id"], "message", now)
                 connection.commit()
                 committed = True
+            _send_push_notification(config, recipient_id, user["id"], "message")
             return {
                 "message": {
                     "id": cursor.lastrowid,

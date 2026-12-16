@@ -41,6 +41,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch (requestError) {
       console.error("Could not clear online presence during logout.", requestError);
     }
+    const pushToken = localStorage.getItem("kshitij.push-token");
+    if (pushToken) {
+      try {
+        await socialApi.unregisterPushToken(pushToken);
+        localStorage.removeItem("kshitij.push-token");
+      } catch (requestError) {
+        console.error("Could not unregister push notifications during logout.", requestError);
+      }
+    }
     await authApi.logout();
     setUser(null);
   };
