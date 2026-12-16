@@ -1,7 +1,10 @@
 import { Capacitor, CapacitorHttp } from "@capacitor/core";
 
 const configuredApiUrl = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
-const apiBaseUrl = configuredApiUrl;
+const nativeApiUrl = typeof window === "undefined"
+  ? ""
+  : window.location.origin.replace(/\/+$/, "");
+const apiBaseUrl = configuredApiUrl || (Capacitor.isNativePlatform() ? nativeApiUrl : "");
 
 export function apiRequestUrl(path: string): string {
   return `${apiBaseUrl}/api${path}`;
