@@ -9,17 +9,21 @@ import os
 import re
 import secrets
 import sqlite3
+import smtplib
+import ssl
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from email.message import EmailMessage
+from email.utils import formataddr
 from pathlib import Path
 from typing import Any
 
 import psycopg
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
@@ -39,6 +43,7 @@ MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_VIDEO_BYTES = 100 * 1024 * 1024
 MAX_MESSAGE_LENGTH = 2000
 ACCOUNT_DELETION_GRACE_SECONDS = 30 * 24 * 60 * 60
+PASSWORD_RESET_TTL_SECONDS = 30 * 60
 
 MEDIA_TYPES = {
     "image/jpeg": ".jpg",
@@ -60,6 +65,9 @@ class Settings:
     media_storage_path: str = ""
     firebase_service_account_json: str = ""
     firebase_service_account_file: str = ""
+    gmail_smtp_username: str = ""
+    gmail_app_password: str = ""
+    mail_from_name: str = "KSHITIJ"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -93,6 +101,9 @@ class Settings:
             media_storage_path=media_storage_path,
             firebase_service_account_json=os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip(),
             firebase_service_account_file=os.getenv("FIREBASE_SERVICE_ACCOUNT_FILE", "").strip(),
+            gmail_smtp_username=os.getenv("GMAIL_SMTP_USERNAME", "").strip().lower(),
+            gmail_app_password=re.sub(r"\s+", "", os.getenv("GMAIL_APP_PASSWORD", "")),
+            mail_from_name=" ".join(os.getenv("MAIL_FROM_NAME", "KSHITIJ").split())[:80] or "KSHITIJ",
         )
 
     def validate(self) -> None:
@@ -152,6 +163,30 @@ class LoginRequest(BaseModel):
 
 class AccountActionRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
+
+
+class PasswordResetRequest(BaseModel):
+    email: str = Field(max_length=254)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not EMAIL_PATTERN.fullmatch(normalized):
+            raise ValueError("Enter a valid Gmail address")
+        return normalized
+
+
+class PasswordResetConfirm(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+    new_password: str = Field(min_length=12, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Choose a non-empty password")
+        return value
 
 
 class PrivacyUpdate(BaseModel):
@@ -361,6 +396,16 @@ def _initialize_database(database_path: str) -> None:
                 window_started_at INTEGER NOT NULL,
                 request_count INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                used_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_password_reset_user_created
+                ON password_reset_tokens(user_id, created_at DESC);
             CREATE TABLE IF NOT EXISTS revoked_sessions (
                 session_hash TEXT PRIMARY KEY,
                 expires_at INTEGER NOT NULL
@@ -1027,6 +1072,53 @@ def _load_firebase_service_account(settings: Settings) -> dict[str, Any] | None:
         LOGGER.error("Firebase push credentials must be a JSON object.")
         return None
     return service_account
+
+
+def _send_password_reset_email(settings: Settings, recipient: str, reset_url: str) -> bool:
+    if (
+        not settings.gmail_app_password
+        or not settings.gmail_smtp_username
+        or not EMAIL_PATTERN.fullmatch(settings.gmail_smtp_username)
+    ):
+        LOGGER.error("Password reset email is not configured with a valid Gmail sender.")
+        return False
+
+    message = EmailMessage()
+    message["Subject"] = "Reset your KSHITIJ password"
+    message["From"] = formataddr((settings.mail_from_name, settings.gmail_smtp_username))
+    message["To"] = recipient
+    message.set_content(
+        "We received a request to reset your KSHITIJ password.\n\n"
+        f"Use this one-time link within 30 minutes:\n{reset_url}\n\n"
+        "If you did not request this, you can ignore this email."
+    )
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+            server.ehlo()
+            server.starttls(context=ssl.create_default_context())
+            server.ehlo()
+            server.login(settings.gmail_smtp_username, settings.gmail_app_password)
+            server.send_message(message)
+    except (OSError, smtplib.SMTPException):
+        LOGGER.exception("Password reset email delivery failed.")
+        return False
+    return True
+
+
+def _deliver_password_reset_email(
+    settings: Settings,
+    database_path: str,
+    recipient: str,
+    reset_url: str,
+    token_hash: str,
+) -> None:
+    if _send_password_reset_email(settings, recipient, reset_url):
+        return
+    with _database_connection(database_path) as connection:
+        connection.execute(
+            "DELETE FROM password_reset_tokens WHERE token_hash = ? AND used_at IS NULL",
+            (token_hash,),
+        )
 
 
 def _send_push_notification(
@@ -3155,6 +3247,146 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             path="/api",
         )
         return {"user": auth_user}
+
+    @app.post("/api/auth/password-reset/request", status_code=status.HTTP_202_ACCEPTED)
+    def request_password_reset(
+        payload: PasswordResetRequest,
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ):
+        if (
+            not EMAIL_PATTERN.fullmatch(config.gmail_smtp_username)
+            or not config.gmail_app_password
+        ):
+            LOGGER.error("Password reset was requested but Gmail SMTP is not configured.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Password recovery is not configured yet. Please contact the app owner.",
+            )
+
+        now = int(time.time())
+        client_ip = request.client.host if request.client else "unknown"
+        token: str | None = None
+        token_hash: str | None = None
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            allowed = _allow_rate(
+                connection, config.auth_hash_secret, "password-reset-request-ip", client_ip, now, 10, 3600
+            ) and _allow_rate(
+                connection,
+                config.auth_hash_secret,
+                "password-reset-request-email",
+                payload.email,
+                now,
+                5,
+                3600,
+            )
+            if not allowed:
+                connection.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many password reset requests. Try again later.",
+                )
+            connection.execute(
+                "DELETE FROM password_reset_tokens WHERE expires_at <= ? OR used_at IS NOT NULL",
+                (now,),
+            )
+            account = connection.execute(
+                "SELECT id, email FROM users WHERE lower(email) = lower(?)",
+                (payload.email,),
+            ).fetchone()
+            if account is not None:
+                token = secrets.token_urlsafe(32)
+                token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                connection.execute(
+                    "UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
+                    (now, account["id"]),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO password_reset_tokens(user_id, token_hash, created_at, expires_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (account["id"], token_hash, now, now + PASSWORD_RESET_TTL_SECONDS),
+                )
+            connection.commit()
+
+        if token is not None and token_hash is not None:
+            reset_url = f"{config.cors_origins[0]}/password-reset?token={token}"
+            background_tasks.add_task(
+                _deliver_password_reset_email,
+                config,
+                config.database_path,
+                payload.email,
+                reset_url,
+                token_hash,
+            )
+
+        return {
+            "message": "If an account matches this Gmail address, we will try to send a reset link. "
+            "If no email arrives, try again or contact the app owner."
+        }
+
+    @app.post("/api/auth/password-reset/confirm")
+    def confirm_password_reset(payload: PasswordResetConfirm, request: Request):
+        now = int(time.time())
+        client_ip = request.client.host if request.client else "unknown"
+        token_hash = hashlib.sha256(payload.token.encode("utf-8")).hexdigest()
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not _allow_rate(
+                connection, config.auth_hash_secret, "password-reset-confirm-ip", client_ip, now, 20, 3600
+            ):
+                connection.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many password reset attempts. Try again later.",
+                )
+            reset_token = connection.execute(
+                """
+                SELECT id, user_id FROM password_reset_tokens
+                WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
+                """,
+                (token_hash, now),
+            ).fetchone()
+            if reset_token is None:
+                connection.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="This reset link is invalid, expired, or already used.",
+                )
+
+            password_hash = PASSWORD_HASHER.hash(payload.new_password)
+            consumed = connection.execute(
+                """
+                UPDATE password_reset_tokens SET used_at = ?
+                WHERE id = ? AND used_at IS NULL AND expires_at > ?
+                """,
+                (now, reset_token["id"], now),
+            ).rowcount
+            if consumed != 1:
+                connection.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="This reset link is invalid, expired, or already used.",
+                )
+            connection.execute(
+                """
+                UPDATE users
+                SET password_hash = ?, session_version = session_version + 1
+                WHERE id = ?
+                """,
+                (password_hash, reset_token["user_id"]),
+            )
+            connection.execute(
+                """
+                UPDATE password_reset_tokens SET used_at = ?
+                WHERE user_id = ? AND used_at IS NULL
+                """,
+                (now, reset_token["user_id"]),
+            )
+            connection.commit()
+        return {"password_reset": True}
 
     def account_action(
         payload: AccountActionRequest,

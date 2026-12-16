@@ -9,7 +9,7 @@ import {
   LockKeyhole,
   Sparkles,
 } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { authApi } from "@/auth/api";
 import { useAuth } from "@/auth/useAuth";
 import { Logo } from "@/components/ui/Logo";
@@ -213,6 +213,13 @@ export function AuthPage() {
                 </button>
               </form>
 
+              {flow === "login" && (
+                <div className="-mt-1 mb-4 text-right">
+                  <Link to="/password-reset" className="text-xs font-bold text-primary transition hover:text-secondary focus-ring">
+                    Forgot password?
+                  </Link>
+                </div>
+              )}
               <div className="my-5 flex items-center gap-3 text-[10px] font-bold uppercase tracking-[0.14em] text-muted/70">
                 <span className="h-px flex-1 bg-line/[0.08]" />
                 <span>Secure sign-in</span>

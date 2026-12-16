@@ -15,6 +15,7 @@ const ProfilePage = lazy(() => import("@/pages/ProfilePage").then((module) => ({
 const SettingsPage = lazy(() => import("@/pages/SettingsPage").then((module) => ({ default: module.SettingsPage })));
 const AdminPage = lazy(() => import("@/pages/AdminPage").then((module) => ({ default: module.AdminPage })));
 const AuthPage = lazy(() => import("@/pages/AuthPage").then((module) => ({ default: module.AuthPage })));
+const PasswordResetPage = lazy(() => import("@/pages/PasswordResetPage").then((module) => ({ default: module.PasswordResetPage })));
 
 export default function App() {
   return (
@@ -22,6 +23,7 @@ export default function App() {
       <Suspense fallback={<PageSkeleton />}>
         <Routes>
           <Route path="/welcome" element={<AuthPage />} />
+          <Route path="/password-reset" element={<PasswordResetPage />} />
           <Route element={<RequireAuth />}>
             <Route element={<AppLayout />}>
               <Route path="/" element={<HomePage />} />

@@ -22,6 +22,14 @@ Render's free plan documentation: <https://render.com/docs/free>
 4. In the Render service's Environment settings, set `DATABASE_URL` to the Neon connection string, then deploy. The live backend refuses to start without this setting so it cannot silently fall back to temporary SQLite storage.
 5. Wait for the service health check at `/api/health` to pass, then open its public HTTPS URL. New registrations and profile/social database records will persist in Neon.
 
+To enable password recovery, turn on 2-Step Verification for the Gmail account used to send app email, create a Google App Password, and add these variables under the Render service's **Environment** settings:
+
+- `GMAIL_SMTP_USERNAME`: the sender Gmail address.
+- `GMAIL_APP_PASSWORD`: the Google App Password (not the Gmail sign-in password).
+- `MAIL_FROM_NAME`: optional sender label; defaults to `KSHITIJ`.
+
+Save and redeploy after adding them. Keep the App Password in Render's secret settings; never put it in `.env.example`, source control, or chat. Until configured, the forgot-password endpoint reports that recovery is unavailable.
+
 The existing Render SQLite database is not copied automatically. If you have a backup of that SQLite file, stop writes and import it into an empty Neon database before switching traffic:
 
 ```powershell

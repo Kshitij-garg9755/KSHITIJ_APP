@@ -1,4 +1,5 @@
 import os
+import hashlib
 import sqlite3
 import tempfile
 import time
@@ -6,7 +7,8 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
+from unittest.mock import MagicMock, patch
 
 JWT_SECRET = "test-jwt-secret-that-is-long-enough-123456"
 AUTH_SECRET = "test-auth-secret-that-is-different-and-long-456"
@@ -17,7 +19,7 @@ os.environ.setdefault("AUTH_HASH_SECRET", AUTH_SECRET)
 from argon2 import extract_parameters
 from fastapi.testclient import TestClient
 
-from app.main import PASSWORD_HASHER, Settings, _postgres_statement, create_app
+from app.main import PASSWORD_HASHER, Settings, _postgres_statement, _send_password_reset_email, create_app
 
 
 class PasswordAuthTests(unittest.TestCase):
@@ -108,6 +110,133 @@ class PasswordAuthTests(unittest.TestCase):
         missing = self.login(username="no.such.user", password="incorrect-password")
         self.assertEqual(invalid.status_code, 401)
         self.assertEqual(invalid.json(), missing.json())
+
+    def test_password_reset_request_is_unavailable_without_gmail_smtp_configuration(self):
+        response = self.client.post(
+            "/api/auth/password-reset/request",
+            json={"email": "student@gmail.com"},
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("not configured", response.json()["detail"])
+
+    def test_password_reset_email_link_is_single_use_and_revokes_active_sessions(self):
+        settings = replace(
+            self.settings,
+            gmail_smtp_username="sender@gmail.com",
+            gmail_app_password="test-app-password",
+        )
+        client = TestClient(create_app(settings))
+        try:
+            self.assertEqual(client.post(
+                "/api/auth/register",
+                json={
+                    "email": "student@gmail.com",
+                    "full_name": "Student Example",
+                    "password": "correct-horse-battery",
+                },
+            ).status_code, 201)
+            with patch("app.main._send_password_reset_email", return_value=True) as send_email:
+                sent = client.post(
+                    "/api/auth/password-reset/request",
+                    json={"email": "STUDENT@gmail.com"},
+                )
+                missing = client.post(
+                    "/api/auth/password-reset/request",
+                    json={"email": "nobody@gmail.com"},
+                )
+            self.assertEqual(sent.status_code, 202)
+            self.assertEqual(sent.json(), missing.json())
+            send_email.assert_called_once()
+
+            reset_url = send_email.call_args.args[2]
+            token = parse_qs(urlparse(reset_url).query)["token"][0]
+            with closing(sqlite3.connect(self.database_path)) as connection:
+                stored_token_hash = connection.execute(
+                    "SELECT token_hash FROM password_reset_tokens WHERE used_at IS NULL"
+                ).fetchone()[0]
+            self.assertEqual(stored_token_hash, hashlib.sha256(token.encode("utf-8")).hexdigest())
+            self.assertNotEqual(stored_token_hash, token)
+
+            with patch("app.main.time.time", return_value=int(time.time()) + 1801):
+                expired = client.post(
+                    "/api/auth/password-reset/confirm",
+                    json={"token": token, "new_password": "new-correct-password-123"},
+                )
+            self.assertEqual(expired.status_code, 400)
+            reset = client.post(
+                "/api/auth/password-reset/confirm",
+                json={"token": token, "new_password": "new-correct-password-123"},
+            )
+            self.assertEqual(reset.status_code, 200)
+            self.assertEqual(reset.json(), {"password_reset": True})
+            self.assertEqual(client.get("/api/auth/me").status_code, 401)
+            self.assertEqual(
+                client.post(
+                    "/api/auth/password-reset/confirm",
+                    json={"token": token, "new_password": "another-correct-password-123"},
+                ).status_code,
+                400,
+            )
+            self.assertEqual(self.login().status_code, 401)
+            self.assertEqual(
+                client.post(
+                    "/api/auth/login",
+                    json={"username": "student.example", "password": "new-correct-password-123"},
+                ).status_code,
+                200,
+            )
+        finally:
+            client.close()
+
+    def test_password_reset_email_uses_gmail_starttls_and_app_password(self):
+        settings = replace(
+            self.settings,
+            gmail_smtp_username="sender@gmail.com",
+            gmail_app_password="test-app-password",
+        )
+        smtp_context = MagicMock()
+        smtp = smtp_context.__enter__.return_value
+        with patch("app.main.smtplib.SMTP", return_value=smtp_context) as smtp_factory:
+            sent = _send_password_reset_email(
+                settings,
+                "student@gmail.com",
+                "https://example.test/password-reset?token=one-time-token",
+            )
+        self.assertTrue(sent)
+        smtp_factory.assert_called_once_with("smtp.gmail.com", 587, timeout=15)
+        smtp.starttls.assert_called_once()
+        smtp.login.assert_called_once_with("sender@gmail.com", "test-app-password")
+        smtp.send_message.assert_called_once()
+
+    def test_password_reset_delivery_failure_does_not_leave_an_active_token(self):
+        settings = replace(
+            self.settings,
+            gmail_smtp_username="sender@gmail.com",
+            gmail_app_password="test-app-password",
+        )
+        client = TestClient(create_app(settings))
+        try:
+            self.assertEqual(client.post(
+                "/api/auth/register",
+                json={
+                    "email": "student@gmail.com",
+                    "full_name": "Student Example",
+                    "password": "correct-horse-battery",
+                },
+            ).status_code, 201)
+            with patch("app.main._send_password_reset_email", return_value=False):
+                response = client.post(
+                    "/api/auth/password-reset/request",
+                    json={"email": "student@gmail.com"},
+                )
+            self.assertEqual(response.status_code, 202)
+            with closing(sqlite3.connect(self.database_path)) as connection:
+                active_tokens = connection.execute(
+                    "SELECT COUNT(*) FROM password_reset_tokens WHERE used_at IS NULL"
+                ).fetchone()[0]
+            self.assertEqual(active_tokens, 0)
+        finally:
+            client.close()
 
     def test_username_collision_gets_unique_case_insensitive_suffix(self):
         first = self.register()

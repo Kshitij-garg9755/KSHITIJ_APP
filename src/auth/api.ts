@@ -60,6 +60,16 @@ export const authApi = {
       method: "POST",
       body: JSON.stringify({ username, password }),
     }),
+  requestPasswordReset: (email: string) =>
+    request<{ message: string }>("/auth/password-reset/request", {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    }),
+  resetPassword: (token: string, newPassword: string) =>
+    request<{ password_reset: boolean }>("/auth/password-reset/confirm", {
+      method: "POST",
+      body: JSON.stringify({ token, new_password: newPassword }),
+    }),
   currentUser: () => request<{ user: AuthUser }>("/auth/me"),
   logout: () => request<void>("/auth/logout", { method: "POST" }),
   deactivateAccount: (password: string) =>
