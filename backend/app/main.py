@@ -1897,14 +1897,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchall()
             unread_count = connection.execute(
                 """
-                SELECT COUNT(*) FROM notifications n
+                SELECT COUNT(*) AS count FROM notifications n
                 JOIN users actor ON actor.id = n.actor_id
                 WHERE n.recipient_id = ? AND n.read_at IS NULL
                   AND actor.deactivated_at IS NULL
                   AND actor.deletion_requested_at IS NULL
                 """,
                 (user["id"],),
-            ).fetchone()[0]
+            ).fetchone()["count"]
         return {
             "notifications": [
                 {
@@ -2151,12 +2151,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             like_count = connection.execute(
                 """
-                SELECT COUNT(*) FROM story_likes sl JOIN users liker ON liker.id = sl.user_id
+                SELECT COUNT(*) AS count FROM story_likes sl JOIN users liker ON liker.id = sl.user_id
                 WHERE sl.story_id = ? AND liker.deactivated_at IS NULL
                   AND liker.deletion_requested_at IS NULL
                 """,
                 (story_id,),
-            ).fetchone()[0]
+            ).fetchone()["count"]
             connection.commit()
         return {"liked": True, "like_count": like_count}
 
@@ -2185,12 +2185,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             like_count = connection.execute(
                 """
-                SELECT COUNT(*) FROM story_likes sl JOIN users liker ON liker.id = sl.user_id
+                SELECT COUNT(*) AS count FROM story_likes sl JOIN users liker ON liker.id = sl.user_id
                 WHERE sl.story_id = ? AND liker.deactivated_at IS NULL
                   AND liker.deletion_requested_at IS NULL
                 """,
                 (story_id,),
-            ).fetchone()[0]
+            ).fetchone()["count"]
         return {"liked": False, "like_count": like_count}
 
     @app.get("/api/stories/{story_id}/comments")
@@ -2508,12 +2508,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             like_count = connection.execute(
                 """
-                SELECT COUNT(*) FROM post_likes pl JOIN users liker ON liker.id = pl.user_id
+                SELECT COUNT(*) AS count FROM post_likes pl JOIN users liker ON liker.id = pl.user_id
                 WHERE pl.post_id = ? AND liker.deactivated_at IS NULL
                   AND liker.deletion_requested_at IS NULL
                 """,
                 (post_id,),
-            ).fetchone()[0]
+            ).fetchone()["count"]
             connection.commit()
         if should_notify:
             _send_push_notification(config, post["author_id"], user["id"], "like", post_id)
@@ -2538,12 +2538,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             like_count = connection.execute(
                 """
-                SELECT COUNT(*) FROM post_likes pl JOIN users liker ON liker.id = pl.user_id
+                SELECT COUNT(*) AS count FROM post_likes pl JOIN users liker ON liker.id = pl.user_id
                 WHERE pl.post_id = ? AND liker.deactivated_at IS NULL
                   AND liker.deletion_requested_at IS NULL
                 """,
                 (post_id,),
-            ).fetchone()[0]
+            ).fetchone()["count"]
         return {"liked": False, "like_count": like_count}
 
     @app.get("/api/posts/{post_id}/comments")
