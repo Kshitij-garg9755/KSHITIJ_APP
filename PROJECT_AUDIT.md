@@ -40,11 +40,13 @@ The current architecture is a React/Vite client, a FastAPI service with direct S
 - `.\gradlew.bat testDebugUnitTest` from `android` — Gradle task completed successfully. This was not a phone/UI test; no APK was installed during this run.
 - Local desktop browser playback check — two synthetic 8-second reels were each observed advancing for over 2.6 seconds after activation; other video elements remained paused and no media errors were reported. Reel DM share dialog rendered and correctly disabled sending when the test account had no eligible recipients.
 - Local multi-account test session on 2026-12-16 — three accounts are available in the isolated TEMP database (`kshitij.local.tester`, `kshitij.local.tester.two`, and `kshitij.local.tester.three`). Separate browser origins isolate session cookies. The sender's Reels share dialog listed tester two and tester three as eligible recipients, and tester three's inbox listed the sender. No message was sent, so end-to-end Reel DM delivery remains unverified.
+- Production deployment — commit `4611a45` auto-deployed to Render and is marked Live. The hosted website returned HTTP 200, `/api/health` returned `{"status":"ok"}`, and production OpenAPI exposed the follow-request accept/reject routes. No production user records were read or edited. Render's configured `/tmp` database/media remain ephemeral and are not backed up.
+- Android install — APK version 1.1 (versionCode 2) was built with `https://kshitij-social-demo.onrender.com` as its API origin and installed in place on the connected RMX3762 phone with `adb install -r`; Android reports versionCode 2/versionName 1.1. The previous app was not uninstalled.
 - Follow approval — new follow attempts now create a persisted request, shown with Accept/Reject actions for the recipient. Acceptance creates the follower relationship; rejection or cancellation removes the pending request/notification. Existing accepted follows are preserved. Backend tests cover ownership, duplicate requests, feed gating, acceptance, rejection, and cancellation.
 - Reel UI — removed the highlighted `1 / 1` counter. On the active local desktop reel, playback remained unpaused with no media error and advanced 3.03 seconds during a 3-second observation. This does not verify playback on Android or across multiple real reels.
-- Connected-phone checks remain unverified. No APK was installed or updated; no production database or data was used.
+- Phone package installation is verified, but app startup and actual Android Reel playback were not observed. The deployment can reset hosted data because Render storage is temporary.
 - Backend test output includes Starlette/httpx and FastAPI status-code deprecation warnings; they did not fail the suite.
-- Latest Android APK/device playback, screen-size coverage, production backup/restore, real notification delivery, and successful Reel-to-DM delivery with a second account were not verified.
+- Android in-app playback, screen-size coverage, production backup/restore, real notification delivery, and successful Reel-to-DM message delivery with a second account remain unverified.
 
 ## Phase tracking
 
