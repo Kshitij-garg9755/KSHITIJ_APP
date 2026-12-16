@@ -29,7 +29,7 @@ If Render says the service name is already taken, change `name` in `render.yaml`
 
 The APK bundles the frontend locally. API calls use Capacitor's native HTTP plugin, and media requests use Android's native network stack, so the app does not depend on WebView's DNS resolver. Set `VITE_API_BASE_URL` to the exact HTTPS origin shown by Render (no trailing slash), then build. Recipients do not need to change their phone DNS settings.
 
-Android push notifications also require a Firebase project. Add an Android app with package ID `com.kshitij.social`, place its `google-services.json` at `android\app\google-services.json`, and set the service-account JSON in Render as the `FIREBASE_SERVICE_ACCOUNT_JSON` environment variable. Keep the service-account key out of source control and chat. In-app notifications work without these Firebase settings; phone push delivery does not.
+Android push notifications also require a Firebase project. Add an Android app with package ID `com.kshitij.social` and place its `google-services.json` at `android\app\google-services.json` (this file is git-ignored). Upload the service-account JSON as a Render secret file, then set `FIREBASE_SERVICE_ACCOUNT_FILE` to its `/etc/secrets/<filename>` path. Alternatively, set the JSON directly in Render as `FIREBASE_SERVICE_ACCOUNT_JSON`. Never commit or share the service-account key. In-app notifications work without Firebase; phone push delivery does not.
 
 ```powershell
 Set-Location C:\Users\admin\Desktop\Kshitij

@@ -3,12 +3,13 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 from PIL import Image
 from fastapi.testclient import TestClient
 
-from app.main import Settings, create_app
+from app.main import Settings, _load_firebase_service_account, create_app
 
 
 class SocialApiTests(unittest.TestCase):
@@ -241,6 +242,28 @@ class SocialApiTests(unittest.TestCase):
             self.second.request("DELETE", "/api/push-tokens", json={"token": token}).json(),
             {"removed": True},
         )
+
+    def test_firebase_service_account_file_is_used_and_inline_json_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            credentials_path = Path(temporary_directory) / "firebase.json"
+            credentials_path.write_text('{"source":"file"}', encoding="utf-8")
+            file_settings = replace(
+                self.settings,
+                firebase_service_account_file=str(credentials_path),
+            )
+            self.assertEqual(
+                _load_firebase_service_account(file_settings),
+                {"source": "file"},
+            )
+
+            inline_settings = replace(
+                file_settings,
+                firebase_service_account_json='{"source":"inline"}',
+            )
+            self.assertEqual(
+                _load_firebase_service_account(inline_settings),
+                {"source": "inline"},
+            )
 
     def test_image_and_video_messages_persist_with_their_attachments(self):
         sender = self.register(self.first, "sender@gmail.com", "Message Sender")

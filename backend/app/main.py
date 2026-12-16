@@ -14,6 +14,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
@@ -55,6 +56,7 @@ class Settings:
     cors_origins: tuple[str, ...]
     media_storage_path: str = ""
     firebase_service_account_json: str = ""
+    firebase_service_account_file: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -81,6 +83,7 @@ class Settings:
             ),
             media_storage_path=media_storage_path,
             firebase_service_account_json=os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip(),
+            firebase_service_account_file=os.getenv("FIREBASE_SERVICE_ACCOUNT_FILE", "").strip(),
         )
 
     def validate(self) -> None:
@@ -727,6 +730,28 @@ def _create_notification(
     return False
 
 
+def _load_firebase_service_account(settings: Settings) -> dict[str, Any] | None:
+    credential_json = settings.firebase_service_account_json
+    if not credential_json and settings.firebase_service_account_file:
+        try:
+            credential_json = Path(settings.firebase_service_account_file).read_text(encoding="utf-8")
+        except OSError:
+            LOGGER.exception("Firebase push credentials file could not be read.")
+            return None
+    if not credential_json:
+        return None
+
+    try:
+        service_account = json.loads(credential_json)
+    except json.JSONDecodeError:
+        LOGGER.exception("Firebase push credentials are invalid JSON.")
+        return None
+    if not isinstance(service_account, dict):
+        LOGGER.error("Firebase push credentials must be a JSON object.")
+        return None
+    return service_account
+
+
 def _send_push_notification(
     settings: Settings,
     recipient_id: int,
@@ -734,14 +759,14 @@ def _send_push_notification(
     kind: str,
     post_id: int | None = None,
 ) -> None:
-    if not settings.firebase_service_account_json:
+    service_account = _load_firebase_service_account(settings)
+    if service_account is None:
         return
 
     try:
         from firebase_admin import credentials, get_app, initialize_app, messaging
         from firebase_admin.exceptions import FirebaseError
 
-        service_account = json.loads(settings.firebase_service_account_json)
         with FIREBASE_APP_LOCK:
             try:
                 firebase_app = get_app("kshitij")
@@ -750,7 +775,7 @@ def _send_push_notification(
                     credentials.Certificate(service_account),
                     name="kshitij",
                 )
-    except (json.JSONDecodeError, ValueError):
+    except ValueError:
         LOGGER.exception("Firebase push credentials are invalid.")
         return
 
