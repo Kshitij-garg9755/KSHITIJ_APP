@@ -1,0 +1,12 @@
+.git
+.venv
+**/.venv
+node_modules
+**/node_modules
+dist
+android
+backend/.env
+.env
+**/__pycache__
+**/*.py[cod]
+backend/data

@@ -1,0 +1,254 @@
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+JWT_SECRET = "test-jwt-secret-that-is-long-enough-123456"
+AUTH_SECRET = "test-auth-secret-that-is-different-and-long-456"
+
+os.environ.setdefault("JWT_SECRET", JWT_SECRET)
+os.environ.setdefault("AUTH_HASH_SECRET", AUTH_SECRET)
+
+from argon2 import extract_parameters
+from fastapi.testclient import TestClient
+
+from app.main import PASSWORD_HASHER, Settings, create_app
+
+
+class PasswordAuthTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.database_path = str(Path(self.temporary_directory.name) / "auth.sqlite3")
+        self.settings = Settings(
+            environment="test",
+            jwt_secret=JWT_SECRET,
+            auth_hash_secret=AUTH_SECRET,
+            database_path=self.database_path,
+            jwt_ttl_seconds=900,
+            cors_origins=("http://localhost:5173",),
+        )
+        self.app = create_app(self.settings)
+        self.client = TestClient(self.app)
+
+    def tearDown(self):
+        self.client.close()
+        self.temporary_directory.cleanup()
+
+    def register(self, *, name="Student Example", email="student@gmail.com", password="correct-horse-battery"):
+        return self.client.post(
+            "/api/auth/register",
+            json={"full_name": name, "email": email, "password": password},
+        )
+
+    def login(self, username="student.example", password="correct-horse-battery"):
+        return self.client.post(
+            "/api/auth/login",
+            json={"username": username, "password": password},
+        )
+
+    def test_registration_assigns_username_hashes_password_and_sets_secure_session(self):
+        response = self.register()
+        self.assertEqual(response.status_code, 201)
+        user = response.json()["user"]
+        self.assertEqual(user["username"], "student.example")
+        self.assertEqual(response.json()["username"], user["username"])
+        self.assertEqual(user["role"], "student")
+        cookie = response.headers.get("set-cookie", "").lower()
+        self.assertIn("httponly", cookie)
+        self.assertIn("samesite=strict", cookie)
+        self.assertNotIn("password", response.text)
+
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            password_hash = connection.execute(
+                "SELECT password_hash FROM users WHERE email = ?", ("student@gmail.com",)
+            ).fetchone()[0]
+        self.assertNotEqual(password_hash, "correct-horse-battery")
+        self.assertEqual(extract_parameters(password_hash).type.name, "ID")
+        self.assertTrue(PASSWORD_HASHER.verify(password_hash, "correct-horse-battery"))
+
+    def test_login_accepts_generated_username_and_invalid_password_has_generic_error(self):
+        self.assertEqual(self.register().status_code, 201)
+        valid = self.login()
+        self.assertEqual(valid.status_code, 200)
+        self.assertEqual(valid.json()["user"]["email"], "student@gmail.com")
+        self.assertIn("httponly", valid.headers.get("set-cookie", "").lower())
+
+        invalid = self.login(password="incorrect-password")
+        missing = self.login(username="no.such.user", password="incorrect-password")
+        self.assertEqual(invalid.status_code, 401)
+        self.assertEqual(invalid.json(), missing.json())
+
+    def test_username_collision_gets_unique_case_insensitive_suffix(self):
+        first = self.register()
+        second = self.register(email="second@gmail.com")
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(second.json()["user"]["username"], "student.example_1")
+
+    def test_public_registration_cannot_assign_admin_role(self):
+        response = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "attacker@gmail.com",
+                "full_name": "Normal Student",
+                "password": "a-very-long-password",
+                "role": "admin",
+                "is_admin": True,
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["user"]["role"], "student")
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            role = connection.execute(
+                "SELECT role FROM users WHERE email = ?", ("attacker@gmail.com",)
+            ).fetchone()[0]
+        self.assertEqual(role, "student")
+
+    def test_duplicate_email_is_rejected(self):
+        self.assertEqual(self.register().status_code, 201)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            connection.execute("UPDATE users SET email = upper(email)")
+            connection.commit()
+        self.assertEqual(self.register().status_code, 409)
+
+    def test_login_rate_limit_applies(self):
+        self.assertEqual(self.register().status_code, 201)
+        responses = [
+            self.login(username="student.example", password=f"wrong-password-{index}")
+            for index in range(11)
+        ]
+        self.assertEqual(responses[-1].status_code, 429)
+
+    def test_registration_rate_limit_applies(self):
+        responses = [
+            self.register(email=f"student{index}@gmail.com")
+            for index in range(6)
+        ]
+        self.assertEqual([response.status_code for response in responses], [201] * 5 + [429])
+
+    def test_logout_revokes_existing_session(self):
+        self.assertEqual(self.register().status_code, 201)
+        original_cookie = self.client.cookies.get("kshitij_session")
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 200)
+        self.assertEqual(self.client.post("/api/auth/logout").status_code, 204)
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+        self.client.cookies.set("kshitij_session", original_cookie, path="/api")
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+    def test_session_expires(self):
+        self.assertEqual(self.register().status_code, 201)
+        with patch("app.main.time.time", return_value=int(time.time()) + 901):
+            self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+    def test_production_session_cookie_is_secure(self):
+        production_app = create_app(replace(self.settings, environment="production"))
+        production_client = TestClient(production_app)
+        try:
+            response = production_client.post(
+                "/api/auth/register",
+                json={
+                    "email": "production@gmail.com",
+                    "full_name": "Production Student",
+                    "password": "a-production-password",
+                },
+            )
+            self.assertEqual(response.status_code, 201)
+            cookie = response.headers.get("set-cookie", "").lower()
+            self.assertIn("secure", cookie)
+            self.assertIn("httponly", cookie)
+            self.assertIn("samesite=strict", cookie)
+        finally:
+            production_client.close()
+
+    def test_authenticated_normal_user_cannot_access_admin_api(self):
+        self.assertEqual(self.register().status_code, 201)
+        self.assertEqual(self.client.get("/api/admin/overview").status_code, 404)
+
+    def test_untrusted_and_trusted_cors_origins(self):
+        untrusted = self.client.options(
+            "/api/auth/login",
+            headers={
+                "Origin": "https://untrusted.example",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        self.assertNotIn("access-control-allow-origin", untrusted.headers)
+
+        trusted = self.client.options(
+            "/api/auth/login",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        self.assertEqual(trusted.headers.get("access-control-allow-origin"), "http://localhost:5173")
+        self.assertEqual(trusted.headers.get("access-control-allow-credentials"), "true")
+
+    def test_legacy_user_migrates_with_username_but_no_password_or_otp_login(self):
+        legacy_path = str(Path(self.temporary_directory.name) / "legacy.sqlite3")
+        with closing(sqlite3.connect(legacy_path)) as connection:
+            connection.execute(
+                """
+                CREATE TABLE users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT NOT NULL UNIQUE,
+                    full_name TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'student',
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO users(email, full_name, role, created_at) VALUES (?, ?, ?, ?)",
+                ("legacy@gmail.com", "Legacy User", "student", 1),
+            )
+            connection.commit()
+
+        migrated_app = create_app(replace(self.settings, database_path=legacy_path))
+        migrated_client = TestClient(migrated_app)
+        try:
+            with closing(sqlite3.connect(legacy_path)) as connection:
+                username, password_hash = connection.execute(
+                    "SELECT username, password_hash FROM users WHERE email = ?",
+                    ("legacy@gmail.com",),
+                ).fetchone()
+            self.assertEqual(username, "legacy.user")
+            self.assertIsNone(password_hash)
+            response = migrated_client.post(
+                "/api/auth/login",
+                json={"username": username, "password": "any-password"},
+            )
+            self.assertEqual(response.status_code, 401)
+        finally:
+            migrated_client.close()
+
+    def test_otp_routes_are_retired(self):
+        self.assertEqual(
+            self.client.post("/api/auth/request-otp", json={"email": "student@gmail.com"}).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/verify-otp",
+                json={"email": "student@gmail.com", "otp": "000000"},
+            ).status_code,
+            404,
+        )
+
+    def test_configuration_requires_distinct_secrets_and_explicit_cors(self):
+        with self.assertRaisesRegex(RuntimeError, "must be different"):
+            replace(self.settings, auth_hash_secret=JWT_SECRET).validate()
+        with self.assertRaisesRegex(RuntimeError, "explicit trusted origins"):
+            replace(self.settings, cors_origins=("*",)).validate()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: kshitij-social-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: AUTH_HASH_SECRET
+        generateValue: true
+      - key: AUTH_DATABASE_PATH
+        value: /tmp/kshitij-auth.sqlite3
+      - key: MEDIA_STORAGE_PATH
+        value: /tmp/kshitij-media
+      - key: JWT_TTL_SECONDS
+        value: "900"

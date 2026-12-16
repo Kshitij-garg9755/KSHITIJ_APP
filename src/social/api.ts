@@ -1,0 +1,209 @@
+export type SocialPost = {
+  id: number;
+  author_id: number;
+  author_username: string;
+  author_name: string;
+  author_avatar_url: string | null;
+  media_url: string | null;
+  media_type: string | null;
+  kind: "post" | "reel";
+  caption: string;
+  created_at: number;
+  like_count: number;
+  comment_count: number;
+  liked_by_me: boolean;
+};
+
+export type MessageUser = {
+  id: number;
+  username: string;
+  full_name: string;
+  avatar_url: string | null;
+  is_online: boolean;
+};
+
+export type SocialUser = MessageUser & {
+  bio?: string;
+  is_following?: boolean;
+};
+
+export type SocialProfile = SocialUser & {
+  website: string;
+  post_count: number;
+  follower_count: number;
+  following_count: number;
+};
+
+export type PostComment = {
+  id: number;
+  post_id: number;
+  author_id: number;
+  author_username: string;
+  author_name: string;
+  body: string;
+  created_at: number;
+};
+
+export type Story = {
+  id: number;
+  author_id: number;
+  author_username: string;
+  author_name: string;
+  avatar_url: string | null;
+  media_url: string;
+  media_type: string;
+  caption: string;
+  created_at: number;
+  expires_at: number;
+  like_count: number;
+  liked_by_me: boolean;
+  comment_count: number;
+};
+
+export type StoryComment = {
+  id: number;
+  story_id: number;
+  author_id: number;
+  author_username: string;
+  author_name: string;
+  body: string;
+  created_at: number;
+};
+
+export type SocialNotification = {
+  id: number;
+  kind: "follow" | "like" | "comment";
+  post_id: number | null;
+  created_at: number;
+  read: boolean;
+  actor: SocialUser;
+};
+
+export type DirectMessage = {
+  id: number;
+  sender_id: number;
+  recipient_id: number;
+  body: string;
+  created_at: number;
+  media_url: string | null;
+  media_type: string | null;
+};
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    ...init,
+    credentials: "include",
+  });
+
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(body?.detail || "The request could not be completed.");
+  }
+
+  return (await response.json()) as T;
+}
+
+export const socialApi = {
+  listPosts: (kind?: "post" | "reel", authorId?: number) => {
+    const query = new URLSearchParams();
+    if (kind) query.set("kind", kind);
+    if (authorId) query.set("author_id", String(authorId));
+    const suffix = query.size ? `?${query.toString()}` : "";
+    return request<{ posts: SocialPost[] }>(`/posts${suffix}`);
+  },
+  createPost: (input: { caption: string; kind: "post" | "reel"; file?: File }) => {
+    const body = new FormData();
+    body.set("caption", input.caption);
+    body.set("kind", input.kind);
+    if (input.file) body.set("file", input.file);
+    return request<{ post: SocialPost }>("/posts", { method: "POST", body });
+  },
+  listMessageUsers: () => request<{ users: MessageUser[] }>("/messages/users"),
+  heartbeatPresence: () =>
+    request<{ online: boolean }>("/presence/heartbeat", { method: "POST" }),
+  clearPresence: () =>
+    request<{ online: boolean }>("/presence", { method: "DELETE" }),
+  listMessages: (withUserId: number) =>
+    request<{ messages: DirectMessage[] }>(`/messages?with_user_id=${withUserId}`),
+  deleteMessageForMe: (messageId: number) =>
+    request<{ deleted: boolean; scope: "me" }>(`/messages/${messageId}/for-me`, { method: "DELETE" }),
+  deleteMessageForEveryone: (messageId: number) =>
+    request<{ deleted: boolean; scope: "everyone" }>(`/messages/${messageId}`, { method: "DELETE" }),
+  sendMessage: (recipientId: number, body: string) =>
+    request<{ message: DirectMessage }>("/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ recipient_id: recipientId, body }),
+    }),
+  sendMediaMessage: (recipientId: number, file: File, body = "") => {
+    const formData = new FormData();
+    formData.set("recipient_id", String(recipientId));
+    formData.set("body", body);
+    formData.set("file", file);
+    return request<{ message: DirectMessage }>("/messages/media", { method: "POST", body: formData });
+  },
+  listUsers: (q = "", limit = 20) => {
+    const query = new URLSearchParams({ q, limit: String(limit) });
+    return request<{ users: SocialUser[] }>(`/users?${query.toString()}`);
+  },
+  getProfile: (username: string) =>
+    request<{ profile: SocialProfile }>(`/profiles/${encodeURIComponent(username)}`),
+  updateProfile: (input: { full_name?: string; bio?: string; website?: string }) =>
+    request<{ profile: SocialProfile }>("/me/profile", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  uploadAvatar: (file: File) => {
+    const body = new FormData();
+    body.set("file", file);
+    return request<{ avatar_url: string }>("/me/avatar", { method: "POST", body });
+  },
+  listConnections: (username: string, type: "followers" | "following") =>
+    request<{ users: SocialUser[] }>(`/profiles/${encodeURIComponent(username)}/${type}`),
+  followUser: (userId: number) =>
+    request<{ following: boolean }>(`/users/${userId}/follow`, { method: "POST" }),
+  unfollowUser: (userId: number) =>
+    request<{ following: boolean }>(`/users/${userId}/follow`, { method: "DELETE" }),
+  listStories: () => request<{ stories: Story[] }>("/stories"),
+  createStory: (file: File, caption = "") => {
+    const body = new FormData();
+    body.set("file", file);
+    body.set("caption", caption);
+    return request<{ story: Story }>("/stories", { method: "POST", body });
+  },
+  deleteStory: (storyId: number) =>
+    request<{ deleted: boolean }>(`/stories/${storyId}`, { method: "DELETE" }),
+  likeStory: (storyId: number) =>
+    request<{ liked: boolean; like_count: number }>(`/stories/${storyId}/likes`, { method: "POST" }),
+  unlikeStory: (storyId: number) =>
+    request<{ liked: boolean; like_count: number }>(`/stories/${storyId}/likes`, { method: "DELETE" }),
+  listStoryComments: (storyId: number) =>
+    request<{ comments: StoryComment[] }>(`/stories/${storyId}/comments`),
+  addStoryComment: (storyId: number, body: string) =>
+    request<{ comment: StoryComment }>(`/stories/${storyId}/comments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body }),
+    }),
+  likePost: (postId: number) =>
+    request<{ liked: boolean; like_count: number }>(`/posts/${postId}/likes`, { method: "POST" }),
+  unlikePost: (postId: number) =>
+    request<{ liked: boolean; like_count: number }>(`/posts/${postId}/likes`, { method: "DELETE" }),
+  listComments: (postId: number) =>
+    request<{ comments: PostComment[] }>(`/posts/${postId}/comments`),
+  addComment: (postId: number, body: string) =>
+    request<{ comment: PostComment }>(`/posts/${postId}/comments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body }),
+    }),
+  deletePost: (postId: number) =>
+    request<{ deleted: boolean }>(`/posts/${postId}`, { method: "DELETE" }),
+  listNotifications: () =>
+    request<{ notifications: SocialNotification[] }>("/notifications"),
+  markNotificationRead: (notificationId: number) =>
+    request<{ read: boolean }>(`/notifications/${notificationId}/read`, { method: "PATCH" }),
+  markAllNotificationsRead: () =>
+    request<{ read: boolean }>("/notifications/read-all", { method: "PATCH" }),
+};

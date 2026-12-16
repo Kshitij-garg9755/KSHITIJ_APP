@@ -1,0 +1,51 @@
+# KSHITIJ live demo deployment
+
+This setup deploys the website and FastAPI API together as one HTTPS service. The Android APK can then load the same public URL, so its API requests and secure login cookies stay on the same origin.
+
+## Important: free-demo limitations
+
+The included Render service uses the free plan:
+
+- The service can sleep after 15 minutes without traffic; the first request after sleeping can take about a minute.
+- Its filesystem is temporary. The SQLite database and uploaded media can be lost when the service sleeps, restarts, or redeploys. This is a demo setup, not suitable for real user data.
+- Render's free service has monthly usage limits. Check the current Render plan details before sharing it widely.
+- The database starts fresh on the hosted service. The laptop's local database and media are not uploaded or copied.
+
+Render's free plan documentation: <https://render.com/docs/free>
+
+## Deploy from your Render account
+
+1. Make a **private** Git repository for this project and push the source from your computer. Do not include `.env`, `backend/data`, personal uploads, passwords, or secret values. They are excluded by `.gitignore` and `.dockerignore`; check the repository contents before pushing.
+2. Sign in to Render and choose **New → Blueprint**. Connect your repository and select the branch containing `render.yaml`.
+3. Review the Blueprint. It creates one free web service named `kshitij-social-demo`; Render generates a public `https://...onrender.com` address and TLS certificate. No custom domain is required.
+4. Confirm the deployment and wait for the service health check at `/api/health` to pass.
+5. Open the Render service's public HTTPS URL in a browser. Create a new account for the hosted demo; local laptop accounts are not transferred.
+
+The blueprint generates independent JWT and auth-hashing secrets at the hosting provider. Never put those values into frontend code, this guide, or a chat message.
+
+If Render says the service name is already taken, change `name` in `render.yaml`, redeploy, and use the exact URL Render assigns.
+
+## Build an APK for the live website
+
+After deployment, set `CAPACITOR_SERVER_URL` to the exact HTTPS URL shown by Render (no trailing slash), then build:
+
+```powershell
+Set-Location C:\Users\admin\Desktop\Kshitij
+$env:CAPACITOR_SERVER_URL = "https://YOUR-SERVICE.onrender.com"
+npx cap sync android
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
+Set-Location C:\Users\admin\Desktop\Kshitij\android
+.\gradlew.bat assembleDebug
+```
+
+The APK is created at:
+
+`android\app\build\outputs\apk\debug\app-debug.apk`
+
+Send that APK to Android users. They must allow installing apps from the source they use to receive it. This is a **debug APK**, not a Play Store release; share it only with people you trust. When you change the public URL or app, build a new APK. Free-service restarts may log users out or reset hosted data.
+
+## Local development remains unchanged
+
+For laptop development, use [RUN_GUIDE.md](./RUN_GUIDE.md). Do not set `CAPACITOR_SERVER_URL` when making a normal locally bundled APK; otherwise it will point at a remote URL.

@@ -1,0 +1,13 @@
+.env
+**/.env
+**/__pycache__/
+**/*.py[cod]
+**/.venv/
+backend/data/
+*.sqlite3
+node_modules/
+dist/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

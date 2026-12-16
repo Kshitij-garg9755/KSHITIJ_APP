@@ -1,0 +1,2008 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field, field_validator
+from PIL import Image, ImageOps, UnidentifiedImageError
+from dotenv import load_dotenv
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+load_dotenv(BACKEND_DIR / ".env")
+EMAIL_PATTERN = re.compile(r"^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@gmail\.com$", re.IGNORECASE)
+USERNAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9._]{1,28}[a-z0-9])$")
+PASSWORD_HASHER = PasswordHasher()
+DUMMY_PASSWORD_HASH = PASSWORD_HASHER.hash(secrets.token_urlsafe(32))
+MAX_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_VIDEO_BYTES = 100 * 1024 * 1024
+MAX_MESSAGE_LENGTH = 2000
+
+MEDIA_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+}
+
+
+@dataclass(frozen=True)
+class Settings:
+    environment: str
+    jwt_secret: str
+    auth_hash_secret: str
+    database_path: str
+    jwt_ttl_seconds: int
+    cors_origins: tuple[str, ...]
+    media_storage_path: str = ""
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        database_path = os.getenv("AUTH_DATABASE_PATH", "data/kshitij-auth.sqlite3")
+        if not Path(database_path).is_absolute():
+            database_path = str(BACKEND_DIR / database_path)
+        media_storage_path = os.getenv("MEDIA_STORAGE_PATH", "data/media").strip()
+        if not Path(media_storage_path).is_absolute():
+            media_storage_path = str(BACKEND_DIR / media_storage_path)
+        cors_origins = os.getenv("CORS_ORIGINS")
+        if cors_origins is None:
+            cors_origins = os.getenv("RENDER_EXTERNAL_URL", "http://localhost:5173")
+
+        return cls(
+            environment=os.getenv("APP_ENV", "development").strip().lower(),
+            jwt_secret=os.getenv("JWT_SECRET", ""),
+            auth_hash_secret=os.getenv("AUTH_HASH_SECRET", os.getenv("OTP_HASH_SECRET", "")),
+            database_path=database_path,
+            jwt_ttl_seconds=int(os.getenv("JWT_TTL_SECONDS", "900")),
+            cors_origins=tuple(
+                origin.strip().rstrip("/")
+                for origin in cors_origins.split(",")
+                if origin.strip()
+            ),
+            media_storage_path=media_storage_path,
+        )
+
+    def validate(self) -> None:
+        if self.environment not in {"development", "test", "production"}:
+            raise RuntimeError("APP_ENV must be development, test, or production")
+        if len(self.jwt_secret) < 32 or len(self.auth_hash_secret) < 32:
+            raise RuntimeError("JWT_SECRET and AUTH_HASH_SECRET must each be at least 32 characters")
+        if self.jwt_secret.startswith("replace-with-") or self.auth_hash_secret.startswith("replace-with-"):
+            raise RuntimeError("Replace the example secrets before starting the API")
+        if hmac.compare_digest(self.jwt_secret, self.auth_hash_secret):
+            raise RuntimeError("JWT_SECRET and AUTH_HASH_SECRET must be different")
+        if not self.cors_origins or "*" in self.cors_origins:
+            raise RuntimeError("CORS_ORIGINS must contain explicit trusted origins")
+        if not 300 <= self.jwt_ttl_seconds <= 3600:
+            raise RuntimeError("JWT_TTL_SECONDS must be between 300 and 3600")
+class RegisterRequest(BaseModel):
+    email: str = Field(max_length=254)
+    full_name: str = Field(min_length=2, max_length=150)
+    password: str = Field(min_length=12, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not EMAIL_PATTERN.fullmatch(normalized):
+            raise ValueError("Enter a valid Gmail address")
+        return normalized
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        normalized = " ".join(value.split())
+        if len(normalized) < 2:
+            raise ValueError("Enter your full name")
+        return normalized
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=30)
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not USERNAME_PATTERN.fullmatch(normalized):
+            raise ValueError("Enter a valid username")
+        return normalized
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Enter your password")
+        return value
+
+
+class MessageCreate(BaseModel):
+    recipient_id: int = Field(gt=0)
+    body: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
+
+    @field_validator("body")
+    @classmethod
+    def validate_body(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Message cannot be empty")
+        return normalized
+
+
+class ProfileUpdate(BaseModel):
+    full_name: str | None = Field(default=None, min_length=2, max_length=150)
+    bio: str | None = Field(default=None, max_length=500)
+    website: str | None = Field(default=None, max_length=255)
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = " ".join(value.split())
+        if len(normalized) < 2:
+            raise ValueError("Enter your full name")
+        return normalized
+
+    @field_validator("website")
+    @classmethod
+    def validate_website(cls, value: str | None) -> str | None:
+        normalized = value.strip() if value is not None else None
+        if normalized and not re.fullmatch(r"https?://\S+", normalized, flags=re.IGNORECASE):
+            raise ValueError("Website must start with http:// or https://")
+        return normalized
+
+
+class CommentCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("body")
+    @classmethod
+    def validate_body(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Comment cannot be empty")
+        return normalized
+
+
+def _connect(database_path: str) -> sqlite3.Connection:
+    connection = sqlite3.connect(database_path, timeout=10, isolation_level=None)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 10000")
+    return connection
+
+
+@contextmanager
+def _database_connection(database_path: str):
+    connection = _connect(database_path)
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+def _initialize_database(database_path: str) -> None:
+    Path(database_path).parent.mkdir(parents=True, exist_ok=True)
+    with _database_connection(database_path) as connection:
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE,
+                full_name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'student',
+                created_at INTEGER NOT NULL,
+                username TEXT,
+                password_hash TEXT
+            );
+            CREATE TABLE IF NOT EXISTS otp_challenges (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                otp_hash TEXT NOT NULL,
+                flow TEXT NOT NULL CHECK (flow IN ('login', 'register')),
+                full_name TEXT,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                consumed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_otp_email_created
+                ON otp_challenges(email, created_at DESC);
+            CREATE TABLE IF NOT EXISTS otp_request_state (
+                email_key TEXT PRIMARY KEY,
+                last_requested_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rate_limits (
+                bucket_key TEXT PRIMARY KEY,
+                window_started_at INTEGER NOT NULL,
+                request_count INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS revoked_sessions (
+                session_hash TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS media_assets (
+                id TEXT PRIMARY KEY,
+                owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                storage_name TEXT NOT NULL UNIQUE,
+                content_type TEXT NOT NULL,
+                byte_size INTEGER NOT NULL CHECK (byte_size > 0),
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_media_owner_created
+                ON media_assets(owner_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                media_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('post', 'reel')),
+                caption TEXT NOT NULL DEFAULT '' CHECK (length(caption) <= 2200),
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_posts_kind_created
+                ON posts(kind, created_at DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                body TEXT NOT NULL DEFAULT '' CHECK (length(body) <= 2000),
+                media_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                created_at INTEGER NOT NULL,
+                CHECK (sender_id <> recipient_id),
+                CHECK (length(body) > 0 OR media_id IS NOT NULL)
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_pair_id
+                ON messages(sender_id, recipient_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_recipient_id
+                ON messages(recipient_id, sender_id, id DESC);
+            CREATE TABLE IF NOT EXISTS message_hidden_for (
+                message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                hidden_at INTEGER NOT NULL,
+                PRIMARY KEY (message_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS user_presence (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                last_seen_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS profiles (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                bio TEXT NOT NULL DEFAULT '' CHECK (length(bio) <= 500),
+                website TEXT NOT NULL DEFAULT '',
+                avatar_media_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS follows (
+                follower_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                followed_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (follower_id, followed_id),
+                CHECK (follower_id <> followed_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_follows_followed_created
+                ON follows(followed_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS post_likes (
+                post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (post_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_post_likes_user_created
+                ON post_likes(user_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000),
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_comments_post_id
+                ON comments(post_id, id DESC);
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                actor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK (kind IN ('follow', 'like', 'comment')),
+                post_id INTEGER REFERENCES posts(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                read_at INTEGER,
+                CHECK (recipient_id <> actor_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created
+                ON notifications(recipient_id, created_at DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS stories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                media_id TEXT NOT NULL UNIQUE REFERENCES media_assets(id) ON DELETE CASCADE,
+                caption TEXT NOT NULL DEFAULT '' CHECK (length(caption) <= 500),
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL CHECK (expires_at > created_at)
+            );
+            CREATE INDEX IF NOT EXISTS idx_stories_author_expiry
+                ON stories(author_id, expires_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_stories_expiry
+                ON stories(expires_at);
+            CREATE TABLE IF NOT EXISTS story_likes (
+                story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (story_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_story_likes_user_created
+                ON story_likes(user_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS story_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+                author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000),
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_story_comments_story_id
+                ON story_comments(story_id, id DESC);
+            """
+        )
+        message_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        if "media_id" not in message_columns:
+            connection.execute("ALTER TABLE messages RENAME TO messages_legacy")
+            connection.execute(
+                """
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    body TEXT NOT NULL DEFAULT '' CHECK (length(body) <= 2000),
+                    media_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                    created_at INTEGER NOT NULL,
+                    CHECK (sender_id <> recipient_id),
+                    CHECK (length(body) > 0 OR media_id IS NOT NULL)
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO messages(id, sender_id, recipient_id, body, created_at)
+                SELECT id, sender_id, recipient_id, body, created_at FROM messages_legacy
+                """
+            )
+            connection.execute("DROP TABLE messages_legacy")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_pair_id ON messages(sender_id, recipient_id, id DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_recipient_id ON messages(recipient_id, sender_id, id DESC)"
+        )
+        user_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "username" not in user_columns:
+            connection.execute("ALTER TABLE users ADD COLUMN username TEXT")
+        if "password_hash" not in user_columns:
+            connection.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower
+            ON users(lower(username)) WHERE username IS NOT NULL
+            """
+        )
+        connection.execute("BEGIN IMMEDIATE")
+        legacy_users = connection.execute(
+            "SELECT id, full_name, email FROM users WHERE username IS NULL ORDER BY id"
+        ).fetchall()
+        for user in legacy_users:
+            username = _available_username(connection, user["full_name"] or user["email"].split("@", 1)[0])
+            connection.execute("UPDATE users SET username = ? WHERE id = ?", (username, user["id"]))
+        connection.execute(
+            "INSERT OR IGNORE INTO profiles(user_id, updated_at) SELECT id, created_at FROM users"
+        )
+        connection.commit()
+
+
+def _available_username(connection: sqlite3.Connection, full_name: str) -> str:
+    base = full_name.strip().lower().replace(" ", ".")
+    base = re.sub(r"[^a-z0-9._]", "", base)
+    base = re.sub(r"[._]{2,}", ".", base).strip("._") or "user"
+    base = base[:30].rstrip("._") or "user"
+    if len(base) < 3:
+        base = f"{base}user"[:30]
+
+    for suffix in range(0, 1_000_000):
+        ending = "" if suffix == 0 else f"_{suffix}"
+        candidate = f"{base[:30 - len(ending)]}{ending}"
+        exists = connection.execute(
+            "SELECT 1 FROM users WHERE lower(username) = lower(?)", (candidate,)
+        ).fetchone()
+        if exists is None:
+            return candidate
+    raise RuntimeError("Unable to allocate a unique username")
+
+
+
+
+
+def _media_root(settings: Settings) -> Path:
+    if settings.media_storage_path:
+        return Path(settings.media_storage_path).resolve()
+    return (Path(settings.database_path).resolve().parent / "media").resolve()
+
+
+def _detected_media_type(prefix: bytes) -> str | None:
+    if prefix.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if prefix.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(prefix) >= 12 and prefix[:4] == b"RIFF" and prefix[8:12] == b"WEBP":
+        return "image/webp"
+    if len(prefix) >= 12 and prefix[4:8] == b"ftyp":
+        return "video/mp4"
+    if prefix.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    return None
+
+
+def _sanitize_image(path: Path, content_type: str) -> int:
+    expected_formats = {
+        "image/jpeg": "JPEG",
+        "image/png": "PNG",
+        "image/webp": "WEBP",
+    }
+    sanitized_path = path.with_suffix(".clean")
+    try:
+        with Image.open(path) as image:
+            if image.format != expected_formats[content_type]:
+                raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Invalid image format")
+            if image.width * image.height > 25_000_000:
+                raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Image dimensions are too large")
+            image.load()
+            clean_image = ImageOps.exif_transpose(image)
+            if content_type == "image/jpeg" and clean_image.mode not in {"L", "RGB"}:
+                clean_image = clean_image.convert("RGB")
+            clean_image.save(sanitized_path, format=expected_formats[content_type])
+        size = sanitized_path.stat().st_size
+        if size > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Processed image is too large")
+        os.replace(sanitized_path, path)
+        return size
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Invalid image file") from exc
+    finally:
+        sanitized_path.unlink(missing_ok=True)
+
+
+async def _store_media(upload: UploadFile, settings: Settings) -> tuple[str, str, int, Path]:
+    content_type = (upload.content_type or "").split(";", 1)[0].strip().lower()
+    extension = MEDIA_TYPES.get(content_type)
+    if extension is None:
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Unsupported media type")
+
+    is_video = content_type.startswith("video/")
+    max_bytes = MAX_VIDEO_BYTES if is_video else MAX_IMAGE_BYTES
+    media_id = secrets.token_urlsafe(24)
+    root = _media_root(settings)
+    root.mkdir(parents=True, exist_ok=True)
+    storage_name = f"{media_id}{extension}"
+    temporary_path = root / f".{media_id}.part"
+    final_path = root / storage_name
+    total_bytes = 0
+    prefix = bytearray()
+
+    try:
+        with temporary_path.open("xb") as output:
+            while chunk := await upload.read(64 * 1024):
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Media file is too large")
+                if len(prefix) < 16:
+                    prefix.extend(chunk[: 16 - len(prefix)])
+                output.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Media file is empty")
+        if _detected_media_type(bytes(prefix)) != content_type:
+            raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Media content does not match its type")
+        if content_type.startswith("image/"):
+            total_bytes = _sanitize_image(temporary_path, content_type)
+
+        os.replace(temporary_path, final_path)
+        return media_id, storage_name, total_bytes, final_path
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _b64url(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def _sign_session(email: str, settings: Settings, now: int | None = None) -> str:
+    issued_at = int(time.time()) if now is None else now
+    header = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    payload = _b64url(
+        json.dumps(
+            {
+                "sub": email,
+                "iat": issued_at,
+                "exp": issued_at + settings.jwt_ttl_seconds,
+                "iss": "kshitij",
+                "aud": "kshitij-web",
+            },
+            separators=(",", ":"),
+        ).encode()
+    )
+    signing_input = f"{header}.{payload}".encode("ascii")
+    signature = hmac.new(settings.jwt_secret.encode(), signing_input, hashlib.sha256).digest()
+    return f"{header}.{payload}.{_b64url(signature)}"
+
+
+def _verify_session(token: str, settings: Settings) -> str | None:
+    try:
+        header_part, payload_part, signature_part = token.split(".")
+        signing_input = f"{header_part}.{payload_part}".encode("ascii")
+        expected = _b64url(hmac.new(settings.jwt_secret.encode(), signing_input, hashlib.sha256).digest())
+        if not hmac.compare_digest(signature_part, expected):
+            return None
+
+        header = json.loads(base64.urlsafe_b64decode(header_part + "=" * (-len(header_part) % 4)))
+        claims = json.loads(base64.urlsafe_b64decode(payload_part + "=" * (-len(payload_part) % 4)))
+        now = int(time.time())
+        if (
+            header.get("alg") != "HS256"
+            or header.get("typ") != "JWT"
+            or claims.get("iss") != "kshitij"
+            or claims.get("aud") != "kshitij-web"
+            or not isinstance(claims.get("exp"), int)
+            or claims["exp"] <= now
+            or not isinstance(claims.get("sub"), str)
+        ):
+            return None
+        return claims["sub"]
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
+def _keyed_hash(secret: str, value: str) -> str:
+    return hmac.new(secret.encode(), value.encode(), hashlib.sha256).hexdigest()
+
+
+def _allow_rate(
+    connection: sqlite3.Connection,
+    secret: str,
+    scope: str,
+    identity: str,
+    now: int,
+    limit: int,
+    window_seconds: int,
+) -> bool:
+    key = _keyed_hash(secret, f"{scope}:{identity}")
+    row = connection.execute(
+        "SELECT window_started_at, request_count FROM rate_limits WHERE bucket_key = ?", (key,)
+    ).fetchone()
+    if row is None or now - row["window_started_at"] >= window_seconds:
+        connection.execute(
+            """
+            INSERT INTO rate_limits(bucket_key, window_started_at, request_count)
+            VALUES (?, ?, 1)
+            ON CONFLICT(bucket_key) DO UPDATE SET
+                window_started_at = excluded.window_started_at,
+                request_count = 1
+            """,
+            (key, now),
+        )
+        return True
+    if row["request_count"] >= limit:
+        return False
+    connection.execute(
+        "UPDATE rate_limits SET request_count = request_count + 1 WHERE bucket_key = ?", (key,)
+    )
+    return True
+
+
+def _profile_data(connection: sqlite3.Connection, profile_user_id: int, viewer_id: int) -> dict:
+    row = connection.execute(
+        """
+        SELECT u.id, u.username, u.full_name, p.bio, p.website, p.avatar_media_id,
+               (SELECT COUNT(*) FROM posts WHERE author_id = u.id) AS post_count,
+               (SELECT COUNT(*) FROM follows WHERE followed_id = u.id) AS follower_count,
+               (SELECT COUNT(*) FROM follows WHERE follower_id = u.id) AS following_count,
+               EXISTS(
+                   SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = u.id
+               ) AS is_following
+        FROM users u
+        LEFT JOIN profiles p ON p.user_id = u.id
+        WHERE u.id = ?
+        """,
+        (viewer_id, profile_user_id),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+    result = dict(row)
+    result["avatar_url"] = f"/api/media/{result.pop('avatar_media_id')}" if result.get("avatar_media_id") else None
+    result["is_following"] = bool(result["is_following"])
+    return result
+
+
+def _user_summary(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "full_name": row["full_name"],
+        "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+        "is_following": bool(row["is_following"]),
+    }
+
+
+def _create_notification(
+    connection: sqlite3.Connection,
+    recipient_id: int,
+    actor_id: int,
+    kind: str,
+    created_at: int,
+    post_id: int | None = None,
+) -> None:
+    if recipient_id != actor_id:
+        connection.execute(
+            """
+            INSERT INTO notifications(recipient_id, actor_id, kind, post_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (recipient_id, actor_id, kind, post_id, created_at),
+        )
+
+
+def _cleanup_expired_stories(settings: Settings, now: int) -> None:
+    orphaned_media_paths: list[Path] = []
+    with _database_connection(settings.database_path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        expired = connection.execute(
+            """
+            SELECT s.media_id, m.storage_name
+            FROM stories s JOIN media_assets m ON m.id = s.media_id
+            WHERE s.expires_at <= ?
+            """,
+            (now,),
+        ).fetchall()
+        connection.execute("DELETE FROM stories WHERE expires_at <= ?", (now,))
+        for item in expired:
+            referenced = connection.execute(
+                """
+                SELECT 1 FROM posts WHERE media_id = ?
+                UNION ALL SELECT 1 FROM profiles WHERE avatar_media_id = ?
+                UNION ALL SELECT 1 FROM stories WHERE media_id = ?
+                LIMIT 1
+                """,
+                (item["media_id"], item["media_id"], item["media_id"]),
+            ).fetchone()
+            if referenced is None:
+                connection.execute("DELETE FROM media_assets WHERE id = ?", (item["media_id"],))
+                orphaned_media_paths.append(_media_root(settings) / item["storage_name"])
+        connection.commit()
+    for path in orphaned_media_paths:
+        path.unlink(missing_ok=True)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    config = settings or Settings.from_env()
+    config.validate()
+    _initialize_database(config.database_path)
+    _media_root(config).mkdir(parents=True, exist_ok=True)
+    app = FastAPI(title="KSHITIJ API", docs_url=None, redoc_url=None)
+    app.state.settings = config
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(config.cors_origins),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Content-Type"],
+    )
+
+    @app.middleware("http")
+    async def no_store_auth_responses(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Pragma"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        return response
+
+    def current_user(request: Request) -> dict:
+        token = request.cookies.get("kshitij_session")
+        email = _verify_session(token or "", config)
+        if not email:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+        with _database_connection(config.database_path) as connection:
+            revoked = connection.execute(
+                "SELECT 1 FROM revoked_sessions WHERE session_hash = ? AND expires_at > ?",
+                (_keyed_hash(config.auth_hash_secret, token or ""), int(time.time())),
+            ).fetchone()
+            if revoked:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+            user = connection.execute(
+                "SELECT id, email, full_name, role, username FROM users WHERE email = ?", (email,)
+            ).fetchone()
+        if user is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+        return dict(user)
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/api/users")
+    def list_users(
+        q: str = Query(default="", max_length=50),
+        limit: int = Query(default=20, ge=1, le=50),
+        user: dict = Depends(current_user),
+    ):
+        search = f"%{q.strip()}%"
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT u.id, u.username, u.full_name, p.bio, p.avatar_media_id,
+                       EXISTS(
+                           SELECT 1 FROM follows
+                           WHERE follower_id = ? AND followed_id = u.id
+                       ) AS is_following
+                FROM users u
+                LEFT JOIN profiles p ON p.user_id = u.id
+                WHERE u.id <> ?
+                  AND (? = '' OR u.full_name LIKE ? OR u.username LIKE ?)
+                ORDER BY u.full_name COLLATE NOCASE
+                LIMIT ?
+                """,
+                (user["id"], user["id"], q.strip(), search, search, limit),
+            ).fetchall()
+        return {
+            "users": [
+                {
+                    "id": row["id"],
+                    "username": row["username"],
+                    "full_name": row["full_name"],
+                    "bio": row["bio"] or "",
+                    "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "is_following": bool(row["is_following"]),
+                }
+                for row in rows
+            ]
+        }
+
+    @app.get("/api/profiles/{username}")
+    def get_profile(username: str, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            target = connection.execute(
+                "SELECT id FROM users WHERE lower(username) = lower(?)", (username,)
+            ).fetchone()
+            if target is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+            return {"profile": _profile_data(connection, target["id"], user["id"])}
+
+    @app.patch("/api/me/profile")
+    def update_profile(payload: ProfileUpdate, user: dict = Depends(current_user)):
+        values = payload.model_dump(exclude_unset=True)
+        if not values:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="No profile fields supplied")
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if "full_name" in values and values["full_name"] is not None:
+                connection.execute(
+                    "UPDATE users SET full_name = ? WHERE id = ?",
+                    (values["full_name"], user["id"]),
+                )
+            if "bio" in values and values["bio"] is not None:
+                connection.execute(
+                    "UPDATE profiles SET bio = ?, updated_at = ? WHERE user_id = ?",
+                    (values["bio"].strip(), now, user["id"]),
+                )
+            if "website" in values and values["website"] is not None:
+                connection.execute(
+                    "UPDATE profiles SET website = ?, updated_at = ? WHERE user_id = ?",
+                    (values["website"], now, user["id"]),
+                )
+            connection.commit()
+            profile = _profile_data(connection, user["id"], user["id"])
+        return {"profile": profile}
+
+    @app.post("/api/me/avatar", status_code=status.HTTP_201_CREATED)
+    async def upload_avatar(
+        file: UploadFile = File(...),
+        user: dict = Depends(current_user),
+    ):
+        content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+        if content_type not in {"image/jpeg", "image/png", "image/webp"}:
+            await file.close()
+            raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Profile pictures must be JPEG, PNG, or WebP")
+        stored_media: tuple[str, str, int, Path] | None = None
+        committed = False
+        try:
+            stored_media = await _store_media(file, config)
+            now = int(time.time())
+            with _database_connection(config.database_path) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                previous = connection.execute(
+                    "SELECT avatar_media_id FROM profiles WHERE user_id = ?", (user["id"],)
+                ).fetchone()
+                connection.execute(
+                    """
+                    INSERT INTO media_assets(id, owner_id, storage_name, content_type, byte_size, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (stored_media[0], user["id"], stored_media[1], content_type, stored_media[2], now),
+                )
+                connection.execute(
+                    "UPDATE profiles SET avatar_media_id = ?, updated_at = ? WHERE user_id = ?",
+                    (stored_media[0], now, user["id"]),
+                )
+                if previous and previous["avatar_media_id"]:
+                    old_id = previous["avatar_media_id"]
+                    connection.execute("DELETE FROM media_assets WHERE id = ?", (old_id,))
+                connection.commit()
+                committed = True
+            return {"avatar_url": f"/api/media/{stored_media[0]}"}
+        finally:
+            if stored_media and not committed:
+                stored_media[3].unlink(missing_ok=True)
+            await file.close()
+
+    @app.get("/api/profiles/{username}/followers")
+    def list_followers(username: str, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            target = connection.execute(
+                "SELECT id FROM users WHERE lower(username) = lower(?)", (username,)
+            ).fetchone()
+            if target is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+            rows = connection.execute(
+                """
+                SELECT u.id, u.username, u.full_name, p.avatar_media_id,
+                       EXISTS(
+                           SELECT 1 FROM follows f2
+                           WHERE f2.follower_id = ? AND f2.followed_id = u.id
+                       ) AS is_following
+                FROM follows f
+                JOIN users u ON u.id = f.follower_id
+                LEFT JOIN profiles p ON p.user_id = u.id
+                WHERE f.followed_id = ?
+                ORDER BY f.created_at DESC
+                """,
+                (user["id"], target["id"]),
+            ).fetchall()
+        return {"users": [_user_summary(row) for row in rows]}
+
+    @app.get("/api/profiles/{username}/following")
+    def list_following(username: str, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            target = connection.execute(
+                "SELECT id FROM users WHERE lower(username) = lower(?)", (username,)
+            ).fetchone()
+            if target is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+            rows = connection.execute(
+                """
+                SELECT u.id, u.username, u.full_name, p.avatar_media_id,
+                       EXISTS(
+                           SELECT 1 FROM follows f2
+                           WHERE f2.follower_id = ? AND f2.followed_id = u.id
+                       ) AS is_following
+                FROM follows f
+                JOIN users u ON u.id = f.followed_id
+                LEFT JOIN profiles p ON p.user_id = u.id
+                WHERE f.follower_id = ?
+                ORDER BY f.created_at DESC
+                """,
+                (user["id"], target["id"]),
+            ).fetchall()
+        return {"users": [_user_summary(row) for row in rows]}
+
+    @app.post("/api/users/{target_user_id}/follow")
+    def follow_user(target_user_id: int, user: dict = Depends(current_user)):
+        if target_user_id == user["id"]:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="You cannot follow yourself")
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            target = connection.execute("SELECT id FROM users WHERE id = ?", (target_user_id,)).fetchone()
+            if target is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+            if not _allow_rate(
+                connection, config.auth_hash_secret, "follow-user", str(user["id"]), now, 60, 3600
+            ):
+                connection.commit()
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Follow rate limit reached")
+            inserted = connection.execute(
+                "INSERT OR IGNORE INTO follows(follower_id, followed_id, created_at) VALUES (?, ?, ?)",
+                (user["id"], target_user_id, now),
+            ).rowcount
+            if inserted:
+                _create_notification(connection, target_user_id, user["id"], "follow", now)
+            connection.commit()
+        return {"following": True}
+
+    @app.delete("/api/users/{target_user_id}/follow")
+    def unfollow_user(target_user_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                "DELETE FROM follows WHERE follower_id = ? AND followed_id = ?",
+                (user["id"], target_user_id),
+            )
+        return {"following": False}
+
+    @app.get("/api/notifications")
+    def list_notifications(
+        limit: int = Query(default=50, ge=1, le=100),
+        user: dict = Depends(current_user),
+    ):
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT n.id, n.kind, n.post_id, n.created_at, n.read_at,
+                       actor.id AS actor_id, actor.username AS actor_username,
+                       actor.full_name AS actor_name, p.avatar_media_id
+                FROM notifications n
+                JOIN users actor ON actor.id = n.actor_id
+                LEFT JOIN profiles p ON p.user_id = actor.id
+                WHERE n.recipient_id = ?
+                ORDER BY n.id DESC LIMIT ?
+                """,
+                (user["id"], limit),
+            ).fetchall()
+        return {
+            "notifications": [
+                {
+                    "id": row["id"],
+                    "kind": row["kind"],
+                    "post_id": row["post_id"],
+                    "created_at": row["created_at"],
+                    "read": row["read_at"] is not None,
+                    "actor": {
+                        "id": row["actor_id"],
+                        "username": row["actor_username"],
+                        "full_name": row["actor_name"],
+                        "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    },
+                }
+                for row in rows
+            ]
+        }
+
+    @app.patch("/api/notifications/{notification_id}/read")
+    def mark_notification_read(notification_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            result = connection.execute(
+                "UPDATE notifications SET read_at = ? WHERE id = ? AND recipient_id = ?",
+                (int(time.time()), notification_id, user["id"]),
+            )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
+        return {"read": True}
+
+    @app.patch("/api/notifications/read-all")
+    def mark_all_notifications_read(user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                "UPDATE notifications SET read_at = ? WHERE recipient_id = ? AND read_at IS NULL",
+                (int(time.time()), user["id"]),
+            )
+        return {"read": True}
+
+    @app.get("/api/stories")
+    def list_stories(user: dict = Depends(current_user)):
+        now = int(time.time())
+        _cleanup_expired_stories(config, now)
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT s.id, s.author_id, s.media_id, s.caption, s.created_at, s.expires_at,
+                       u.username AS author_username, u.full_name AS author_name,
+                       m.content_type AS media_type, p.avatar_media_id,
+                       (SELECT COUNT(*) FROM story_likes sl WHERE sl.story_id = s.id) AS like_count,
+                       EXISTS(
+                           SELECT 1 FROM story_likes sl
+                           WHERE sl.story_id = s.id AND sl.user_id = ?
+                       ) AS liked_by_me,
+                       (SELECT COUNT(*) FROM story_comments sc WHERE sc.story_id = s.id) AS comment_count
+                FROM stories s
+                JOIN users u ON u.id = s.author_id
+                JOIN media_assets m ON m.id = s.media_id
+                LEFT JOIN profiles p ON p.user_id = u.id
+                WHERE s.expires_at > ?
+                  AND (s.author_id = ? OR EXISTS(
+                      SELECT 1 FROM follows f
+                      WHERE f.follower_id = ? AND f.followed_id = s.author_id
+                  ))
+                ORDER BY s.author_id, s.created_at
+                """,
+                (user["id"], now, user["id"], user["id"]),
+            ).fetchall()
+        return {
+            "stories": [
+                {
+                    "id": row["id"],
+                    "author_id": row["author_id"],
+                    "author_username": row["author_username"],
+                    "author_name": row["author_name"],
+                    "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "media_url": f"/api/media/{row['media_id']}",
+                    "media_type": row["media_type"],
+                    "caption": row["caption"],
+                    "created_at": row["created_at"],
+                    "expires_at": row["expires_at"],
+                    "like_count": row["like_count"],
+                    "liked_by_me": bool(row["liked_by_me"]),
+                    "comment_count": row["comment_count"],
+                }
+                for row in rows
+            ]
+        }
+
+    @app.post("/api/stories", status_code=status.HTTP_201_CREATED)
+    async def create_story(
+        file: UploadFile = File(...),
+        caption: str = Form(default="", max_length=500),
+        user: dict = Depends(current_user),
+    ):
+        content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+        if content_type not in MEDIA_TYPES:
+            await file.close()
+            raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Unsupported story media type")
+        stored_media: tuple[str, str, int, Path] | None = None
+        committed = False
+        try:
+            stored_media = await _store_media(file, config)
+            now = int(time.time())
+            with _database_connection(config.database_path) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if not _allow_rate(
+                    connection, config.auth_hash_secret, "story-create-user", str(user["id"]), now, 10, 86400
+                ):
+                    connection.commit()
+                    raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Daily story limit reached")
+                connection.execute(
+                    """
+                    INSERT INTO media_assets(id, owner_id, storage_name, content_type, byte_size, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (stored_media[0], user["id"], stored_media[1], content_type, stored_media[2], now),
+                )
+                cursor = connection.execute(
+                    """
+                    INSERT INTO stories(author_id, media_id, caption, created_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (user["id"], stored_media[0], caption.strip(), now, now + 86400),
+                )
+                profile = connection.execute(
+                    "SELECT avatar_media_id FROM profiles WHERE user_id = ?", (user["id"],)
+                ).fetchone()
+                connection.commit()
+                committed = True
+            return {
+                "story": {
+                    "id": cursor.lastrowid,
+                    "author_id": user["id"],
+                    "author_username": user["username"],
+                    "author_name": user["full_name"],
+                    "avatar_url": (
+                        f"/api/media/{profile['avatar_media_id']}"
+                        if profile and profile["avatar_media_id"]
+                        else None
+                    ),
+                    "media_url": f"/api/media/{stored_media[0]}",
+                    "media_type": content_type,
+                    "caption": caption.strip(),
+                    "created_at": now,
+                    "expires_at": now + 86400,
+                    "like_count": 0,
+                    "liked_by_me": False,
+                    "comment_count": 0,
+                }
+            }
+        finally:
+            if stored_media and not committed:
+                stored_media[3].unlink(missing_ok=True)
+            await file.close()
+
+    @app.delete("/api/stories/{story_id}")
+    def delete_story(story_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            story = connection.execute(
+                """
+                SELECT s.media_id, m.storage_name FROM stories s
+                JOIN media_assets m ON m.id = s.media_id
+                WHERE s.id = ? AND s.author_id = ?
+                """,
+                (story_id, user["id"]),
+            ).fetchone()
+            if story is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            connection.execute("DELETE FROM stories WHERE id = ?", (story_id,))
+            connection.execute("DELETE FROM media_assets WHERE id = ?", (story["media_id"],))
+        (_media_root(config) / story["storage_name"]).unlink(missing_ok=True)
+        return {"deleted": True}
+
+    @app.post("/api/stories/{story_id}/likes")
+    def like_story(story_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            story = connection.execute(
+                """
+                SELECT s.author_id FROM stories s
+                WHERE s.id = ? AND s.expires_at > ?
+                  AND (s.author_id = ? OR EXISTS(
+                      SELECT 1 FROM follows f
+                      WHERE f.follower_id = ? AND f.followed_id = s.author_id
+                  ))
+                """,
+                (story_id, now, user["id"], user["id"]),
+            ).fetchone()
+            if story is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            if not _allow_rate(
+                connection, config.auth_hash_secret, "story-like-user", str(user["id"]), now, 120, 3600
+            ):
+                connection.commit()
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Like rate limit reached")
+            connection.execute(
+                "INSERT OR IGNORE INTO story_likes(story_id, user_id, created_at) VALUES (?, ?, ?)",
+                (story_id, user["id"], now),
+            )
+            like_count = connection.execute(
+                "SELECT COUNT(*) FROM story_likes WHERE story_id = ?", (story_id,)
+            ).fetchone()[0]
+            connection.commit()
+        return {"liked": True, "like_count": like_count}
+
+    @app.delete("/api/stories/{story_id}/likes")
+    def unlike_story(story_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            story = connection.execute(
+                """
+                SELECT s.id FROM stories s
+                WHERE s.id = ? AND s.expires_at > ?
+                  AND (s.author_id = ? OR EXISTS(
+                      SELECT 1 FROM follows f
+                      WHERE f.follower_id = ? AND f.followed_id = s.author_id
+                  ))
+                """,
+                (story_id, now, user["id"], user["id"]),
+            ).fetchone()
+            if story is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            connection.execute(
+                "DELETE FROM story_likes WHERE story_id = ? AND user_id = ?", (story_id, user["id"])
+            )
+            like_count = connection.execute(
+                "SELECT COUNT(*) FROM story_likes WHERE story_id = ?", (story_id,)
+            ).fetchone()[0]
+        return {"liked": False, "like_count": like_count}
+
+    @app.get("/api/stories/{story_id}/comments")
+    def list_story_comments(
+        story_id: int,
+        limit: int = Query(default=50, ge=1, le=100),
+        user: dict = Depends(current_user),
+    ):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            story = connection.execute(
+                """
+                SELECT s.id FROM stories s
+                WHERE s.id = ? AND s.expires_at > ?
+                  AND (s.author_id = ? OR EXISTS(
+                      SELECT 1 FROM follows f
+                      WHERE f.follower_id = ? AND f.followed_id = s.author_id
+                  ))
+                """,
+                (story_id, now, user["id"], user["id"]),
+            ).fetchone()
+            if story is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            rows = connection.execute(
+                """
+                SELECT c.id, c.story_id, c.author_id, u.username AS author_username,
+                       u.full_name AS author_name, c.body, c.created_at
+                FROM story_comments c JOIN users u ON u.id = c.author_id
+                WHERE c.story_id = ?
+                ORDER BY c.id DESC LIMIT ?
+                """,
+                (story_id, limit),
+            ).fetchall()
+        return {"comments": [dict(row) for row in reversed(rows)]}
+
+    @app.post("/api/stories/{story_id}/comments", status_code=status.HTTP_201_CREATED)
+    def create_story_comment(story_id: int, payload: CommentCreate, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            story = connection.execute(
+                """
+                SELECT s.author_id FROM stories s
+                WHERE s.id = ? AND s.expires_at > ?
+                  AND (s.author_id = ? OR EXISTS(
+                      SELECT 1 FROM follows f
+                      WHERE f.follower_id = ? AND f.followed_id = s.author_id
+                  ))
+                """,
+                (story_id, now, user["id"], user["id"]),
+            ).fetchone()
+            if story is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            if not _allow_rate(
+                connection, config.auth_hash_secret, "story-comment-user", str(user["id"]), now, 30, 3600
+            ):
+                connection.commit()
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Comment rate limit reached")
+            cursor = connection.execute(
+                "INSERT INTO story_comments(story_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
+                (story_id, user["id"], payload.body, now),
+            )
+            comment = {
+                "id": cursor.lastrowid,
+                "story_id": story_id,
+                "author_id": user["id"],
+                "author_username": user["username"],
+                "author_name": user["full_name"],
+                "body": payload.body,
+                "created_at": now,
+            }
+            connection.commit()
+        return {"comment": comment}
+
+    @app.get("/api/posts")
+    def list_posts(
+        kind: str | None = Query(default=None),
+        author_id: int | None = Query(default=None, gt=0),
+        limit: int = Query(default=30, ge=1, le=50),
+        user: dict = Depends(current_user),
+    ):
+        if kind is not None and kind not in {"post", "reel"}:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid post type")
+        filters: list[str] = []
+        parameters: list[object] = []
+        if author_id is None:
+            filters.append(
+                "(p.author_id = ? OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = p.author_id))"
+            )
+            parameters.extend((user["id"], user["id"]))
+        else:
+            filters.append("p.author_id = ?")
+            parameters.append(author_id)
+        if kind is not None:
+            filters.append("p.kind = ?")
+            parameters.append(kind)
+        parameters.append(limit)
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT p.id, p.author_id, u.username AS author_username,
+                       u.full_name AS author_name, p.media_id, ma.content_type AS media_type,
+                       pr.avatar_media_id, p.kind, p.caption, p.created_at,
+                       (SELECT COUNT(*) FROM post_likes pl WHERE pl.post_id = p.id) AS like_count,
+                       (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count,
+                       EXISTS(
+                           SELECT 1 FROM post_likes pl
+                           WHERE pl.post_id = p.id AND pl.user_id = ?
+                       ) AS liked_by_me
+                FROM posts p
+                JOIN users u ON u.id = p.author_id
+                LEFT JOIN media_assets ma ON ma.id = p.media_id
+                LEFT JOIN profiles pr ON pr.user_id = u.id
+                WHERE {' AND '.join(filters)}
+                ORDER BY p.id DESC LIMIT ?
+                """,
+                (user["id"], *parameters),
+            ).fetchall()
+        return {
+            "posts": [
+                {
+                    "id": row["id"],
+                    "author_id": row["author_id"],
+                    "author_username": row["author_username"],
+                    "author_name": row["author_name"],
+                    "author_avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "media_url": f"/api/media/{row['media_id']}" if row["media_id"] else None,
+                    "media_type": row["media_type"],
+                    "kind": row["kind"],
+                    "caption": row["caption"],
+                    "created_at": row["created_at"],
+                    "like_count": row["like_count"],
+                    "comment_count": row["comment_count"],
+                    "liked_by_me": bool(row["liked_by_me"]),
+                }
+                for row in rows
+            ]
+        }
+
+    @app.post("/api/posts", status_code=status.HTTP_201_CREATED)
+    async def create_post(
+        caption: str = Form(default="", max_length=2200),
+        kind: str = Form(default="post"),
+        file: UploadFile | None = File(default=None),
+        user: dict = Depends(current_user),
+    ):
+        caption = caption.strip()
+        if kind not in {"post", "reel"}:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid post type")
+        if kind == "reel" and file is None:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="A video file is required for a reel")
+
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            allowed = _allow_rate(
+                connection, config.auth_hash_secret, "post-create-user", str(user["id"]), now, 10, 600
+            )
+            connection.commit()
+        if not allowed:
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many posts. Try again later.")
+
+        stored_media: tuple[str, str, int, Path] | None = None
+        committed = False
+        try:
+            if file is not None:
+                stored_media = await _store_media(file, config)
+                content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+                if kind == "reel" and not content_type.startswith("video/"):
+                    raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Reels must be videos")
+
+            with _database_connection(config.database_path) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                media_id = stored_media[0] if stored_media else None
+                if stored_media:
+                    connection.execute(
+                        """
+                        INSERT INTO media_assets(id, owner_id, storage_name, content_type, byte_size, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (stored_media[0], user["id"], stored_media[1], content_type, stored_media[2], now),
+                    )
+                cursor = connection.execute(
+                    "INSERT INTO posts(author_id, media_id, kind, caption, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (user["id"], media_id, kind, caption, now),
+                )
+                post_id = cursor.lastrowid
+                profile = connection.execute(
+                    "SELECT avatar_media_id FROM profiles WHERE user_id = ?", (user["id"],)
+                ).fetchone()
+                connection.commit()
+                committed = True
+            return {
+                "post": {
+                    "id": post_id,
+                    "author_id": user["id"],
+                    "author_username": user["username"],
+                    "author_name": user["full_name"],
+                    "author_avatar_url": (
+                        f"/api/media/{profile['avatar_media_id']}"
+                        if profile and profile["avatar_media_id"]
+                        else None
+                    ),
+                    "media_url": f"/api/media/{media_id}" if media_id else None,
+                    "media_type": content_type if stored_media else None,
+                    "kind": kind,
+                    "caption": caption,
+                    "created_at": now,
+                    "like_count": 0,
+                    "comment_count": 0,
+                    "liked_by_me": False,
+                }
+            }
+        finally:
+            if stored_media and not committed:
+                stored_media[3].unlink(missing_ok=True)
+            if file is not None:
+                await file.close()
+
+    @app.delete("/api/posts/{post_id}")
+    def delete_post(post_id: int, user: dict = Depends(current_user)):
+        storage_name: str | None = None
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            post = connection.execute(
+                "SELECT media_id FROM posts WHERE id = ? AND author_id = ?",
+                (post_id, user["id"]),
+            ).fetchone()
+            if post is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+
+            connection.execute(
+                "DELETE FROM posts WHERE id = ? AND author_id = ?",
+                (post_id, user["id"]),
+            )
+            if post["media_id"]:
+                media = connection.execute(
+                    """
+                    SELECT storage_name FROM media_assets ma
+                    WHERE ma.id = ? AND ma.owner_id = ?
+                      AND NOT EXISTS (SELECT 1 FROM posts WHERE media_id = ma.id)
+                      AND NOT EXISTS (SELECT 1 FROM stories WHERE media_id = ma.id)
+                      AND NOT EXISTS (SELECT 1 FROM profiles WHERE avatar_media_id = ma.id)
+                    """,
+                    (post["media_id"], user["id"]),
+                ).fetchone()
+                if media is not None:
+                    connection.execute("DELETE FROM media_assets WHERE id = ?", (post["media_id"],))
+                    storage_name = media["storage_name"]
+            connection.commit()
+
+        if storage_name:
+            (_media_root(config) / storage_name).unlink(missing_ok=True)
+        return {"deleted": True}
+
+    @app.post("/api/posts/{post_id}/likes")
+    def like_post(post_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            post = connection.execute(
+                "SELECT author_id FROM posts WHERE id = ?", (post_id,)
+            ).fetchone()
+            if post is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            if not _allow_rate(
+                connection, config.auth_hash_secret, "post-like-user", str(user["id"]), now, 120, 3600
+            ):
+                connection.commit()
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Like rate limit reached")
+            inserted = connection.execute(
+                "INSERT OR IGNORE INTO post_likes(post_id, user_id, created_at) VALUES (?, ?, ?)",
+                (post_id, user["id"], now),
+            ).rowcount
+            if inserted:
+                _create_notification(connection, post["author_id"], user["id"], "like", now, post_id)
+            like_count = connection.execute(
+                "SELECT COUNT(*) FROM post_likes WHERE post_id = ?", (post_id,)
+            ).fetchone()[0]
+            connection.commit()
+        return {"liked": True, "like_count": like_count}
+
+    @app.delete("/api/posts/{post_id}/likes")
+    def unlike_post(post_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            post = connection.execute("SELECT id FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if post is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            connection.execute(
+                "DELETE FROM post_likes WHERE post_id = ? AND user_id = ?", (post_id, user["id"])
+            )
+            like_count = connection.execute(
+                "SELECT COUNT(*) FROM post_likes WHERE post_id = ?", (post_id,)
+            ).fetchone()[0]
+        return {"liked": False, "like_count": like_count}
+
+    @app.get("/api/posts/{post_id}/comments")
+    def list_post_comments(
+        post_id: int,
+        limit: int = Query(default=50, ge=1, le=100),
+        _user: dict = Depends(current_user),
+    ):
+        with _database_connection(config.database_path) as connection:
+            post = connection.execute("SELECT id FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if post is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            rows = connection.execute(
+                """
+                SELECT c.id, c.post_id, c.author_id, u.username AS author_username,
+                       u.full_name AS author_name, c.body, c.created_at
+                FROM comments c JOIN users u ON u.id = c.author_id
+                WHERE c.post_id = ?
+                ORDER BY c.id DESC LIMIT ?
+                """,
+                (post_id, limit),
+            ).fetchall()
+        return {"comments": [dict(row) for row in reversed(rows)]}
+
+    @app.post("/api/posts/{post_id}/comments", status_code=status.HTTP_201_CREATED)
+    def create_post_comment(post_id: int, payload: CommentCreate, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            post = connection.execute(
+                "SELECT author_id FROM posts WHERE id = ?", (post_id,)
+            ).fetchone()
+            if post is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            if not _allow_rate(
+                connection, config.auth_hash_secret, "post-comment-user", str(user["id"]), now, 30, 3600
+            ):
+                connection.commit()
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Comment rate limit reached")
+            cursor = connection.execute(
+                "INSERT INTO comments(post_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
+                (post_id, user["id"], payload.body, now),
+            )
+            _create_notification(connection, post["author_id"], user["id"], "comment", now, post_id)
+            comment = {
+                "id": cursor.lastrowid,
+                "post_id": post_id,
+                "author_id": user["id"],
+                "author_username": user["username"],
+                "author_name": user["full_name"],
+                "body": payload.body,
+                "created_at": now,
+            }
+            connection.commit()
+        return {"comment": comment}
+
+    @app.get("/api/media/{media_id}")
+    def get_media(media_id: str, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            media = connection.execute(
+                """
+                SELECT ma.storage_name, ma.content_type,
+                       EXISTS(SELECT 1 FROM messages dm WHERE dm.media_id = ma.id) AS is_message_attachment,
+                       EXISTS(
+                           SELECT 1 FROM messages dm
+                           WHERE dm.media_id = ma.id AND (dm.sender_id = ? OR dm.recipient_id = ?)
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM message_hidden_for mh
+                                 WHERE mh.message_id = dm.id AND mh.user_id = ?
+                             )
+                       ) AS can_view_message_attachment
+                FROM media_assets ma WHERE ma.id = ?
+                """,
+                (user["id"], user["id"], user["id"], media_id),
+            ).fetchone()
+        if (
+            media is None
+            or (media["is_message_attachment"] and not media["can_view_message_attachment"])
+            or Path(media["storage_name"]).name != media["storage_name"]
+        ):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found")
+        media_path = _media_root(config) / media["storage_name"]
+        if not media_path.is_file():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found")
+        return FileResponse(
+            media_path,
+            media_type=media["content_type"],
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    @app.post("/api/presence/heartbeat")
+    def heartbeat_presence(user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO user_presence(user_id, last_seen_at) VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET last_seen_at = excluded.last_seen_at
+                """,
+                (user["id"], now),
+            )
+        return {"online": True}
+
+    @app.delete("/api/presence")
+    def clear_presence(user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute("DELETE FROM user_presence WHERE user_id = ?", (user["id"],))
+        return {"online": False}
+
+    @app.get("/api/messages/users")
+    def list_message_users(user: dict = Depends(current_user)):
+        online_since = int(time.time()) - 60
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT u.id, u.username, u.full_name, p.avatar_media_id,
+                       CASE WHEN up.last_seen_at >= ? THEN 1 ELSE 0 END AS is_online
+                FROM users u LEFT JOIN profiles p ON p.user_id = u.id
+                LEFT JOIN user_presence up ON up.user_id = u.id
+                WHERE u.id <> ?
+                ORDER BY u.full_name COLLATE NOCASE LIMIT 500
+                """,
+                (online_since, user["id"]),
+            ).fetchall()
+        return {
+            "users": [
+                {
+                    "id": row["id"],
+                    "username": row["username"],
+                    "full_name": row["full_name"],
+                    "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "is_online": bool(row["is_online"]),
+                }
+                for row in rows
+            ]
+        }
+
+    @app.get("/api/messages")
+    def list_messages(
+        with_user_id: int = Query(gt=0),
+        limit: int = Query(default=100, ge=1, le=100),
+        user: dict = Depends(current_user),
+    ):
+        if with_user_id == user["id"]:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Cannot message yourself")
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT m.id, m.sender_id, m.recipient_id, m.body, m.created_at,
+                       ma.id AS attachment_id, ma.content_type AS media_type
+                FROM messages m
+                LEFT JOIN media_assets ma ON ma.id = m.media_id
+                WHERE ((m.sender_id = ? AND m.recipient_id = ?)
+                   OR (m.sender_id = ? AND m.recipient_id = ?))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM message_hidden_for mh
+                      WHERE mh.message_id = m.id AND mh.user_id = ?
+                  )
+                ORDER BY m.id DESC LIMIT ?
+                """,
+                (user["id"], with_user_id, with_user_id, user["id"], user["id"], limit),
+            ).fetchall()
+        return {
+            "messages": [
+                {
+                    "id": row["id"],
+                    "sender_id": row["sender_id"],
+                    "recipient_id": row["recipient_id"],
+                    "body": row["body"],
+                    "created_at": row["created_at"],
+                    "media_url": f"/api/media/{row['attachment_id']}" if row["attachment_id"] else None,
+                    "media_type": row["media_type"],
+                }
+                for row in reversed(rows)
+            ]
+        }
+
+    @app.delete("/api/messages/{message_id}/for-me")
+    def hide_message_for_me(message_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            message = connection.execute(
+                """
+                SELECT id FROM messages
+                WHERE id = ? AND (sender_id = ? OR recipient_id = ?)
+                """,
+                (message_id, user["id"], user["id"]),
+            ).fetchone()
+            if message is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+            connection.execute(
+                "INSERT OR IGNORE INTO message_hidden_for(message_id, user_id, hidden_at) VALUES (?, ?, ?)",
+                (message_id, user["id"], now),
+            )
+            connection.commit()
+        return {"deleted": True, "scope": "me"}
+
+    @app.delete("/api/messages/{message_id}")
+    def delete_message_for_everyone(message_id: int, user: dict = Depends(current_user)):
+        storage_name: str | None = None
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            message = connection.execute(
+                "SELECT media_id FROM messages WHERE id = ? AND sender_id = ?",
+                (message_id, user["id"]),
+            ).fetchone()
+            if message is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+            connection.execute(
+                "DELETE FROM messages WHERE id = ? AND sender_id = ?",
+                (message_id, user["id"]),
+            )
+            if message["media_id"]:
+                media = connection.execute(
+                    """
+                    SELECT storage_name FROM media_assets ma
+                    WHERE ma.id = ? AND ma.owner_id = ?
+                      AND NOT EXISTS (SELECT 1 FROM posts WHERE media_id = ma.id)
+                      AND NOT EXISTS (SELECT 1 FROM stories WHERE media_id = ma.id)
+                      AND NOT EXISTS (SELECT 1 FROM messages WHERE media_id = ma.id)
+                      AND NOT EXISTS (SELECT 1 FROM profiles WHERE avatar_media_id = ma.id)
+                    """,
+                    (message["media_id"], user["id"]),
+                ).fetchone()
+                if media is not None:
+                    connection.execute("DELETE FROM media_assets WHERE id = ?", (message["media_id"],))
+                    storage_name = media["storage_name"]
+            connection.commit()
+
+        if storage_name:
+            (_media_root(config) / storage_name).unlink(missing_ok=True)
+        return {"deleted": True, "scope": "everyone"}
+
+    @app.post("/api/messages", status_code=status.HTTP_201_CREATED)
+    def send_message(payload: MessageCreate, user: dict = Depends(current_user)):
+        if payload.recipient_id == user["id"]:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Cannot message yourself")
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            recipient = connection.execute(
+                "SELECT id FROM users WHERE id = ?", (payload.recipient_id,)
+            ).fetchone()
+            if recipient is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
+            if not _allow_rate(
+                connection, config.auth_hash_secret, "message-send-user", str(user["id"]), now, 60, 60
+            ):
+                connection.commit()
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Message rate limit reached")
+            cursor = connection.execute(
+                "INSERT INTO messages(sender_id, recipient_id, body, created_at) VALUES (?, ?, ?, ?)",
+                (user["id"], payload.recipient_id, payload.body, now),
+            )
+            message = {
+                "id": cursor.lastrowid,
+                "sender_id": user["id"],
+                "recipient_id": payload.recipient_id,
+                "body": payload.body,
+                "created_at": now,
+                "media_url": None,
+                "media_type": None,
+            }
+            connection.commit()
+        return {"message": message}
+
+    @app.post("/api/messages/media", status_code=status.HTTP_201_CREATED)
+    async def send_media_message(
+        recipient_id: int = Form(gt=0),
+        body: str = Form(default="", max_length=MAX_MESSAGE_LENGTH),
+        file: UploadFile = File(...),
+        user: dict = Depends(current_user),
+    ):
+        body = body.strip()
+        if recipient_id == user["id"]:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Cannot message yourself")
+
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            recipient = connection.execute(
+                "SELECT id FROM users WHERE id = ?", (recipient_id,)
+            ).fetchone()
+            if recipient is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
+            if not _allow_rate(
+                connection, config.auth_hash_secret, "message-send-user", str(user["id"]), now, 60, 60
+            ):
+                connection.commit()
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Message rate limit reached")
+            connection.commit()
+
+        stored_media: tuple[str, str, int, Path] | None = None
+        committed = False
+        try:
+            stored_media = await _store_media(file, config)
+            content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+            with _database_connection(config.database_path) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute("SELECT id FROM users WHERE id = ?", (recipient_id,)).fetchone() is None:
+                    connection.rollback()
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
+                connection.execute(
+                    """
+                    INSERT INTO media_assets(id, owner_id, storage_name, content_type, byte_size, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (stored_media[0], user["id"], stored_media[1], content_type, stored_media[2], now),
+                )
+                cursor = connection.execute(
+                    """
+                    INSERT INTO messages(sender_id, recipient_id, body, media_id, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (user["id"], recipient_id, body, stored_media[0], now),
+                )
+                connection.commit()
+                committed = True
+            return {
+                "message": {
+                    "id": cursor.lastrowid,
+                    "sender_id": user["id"],
+                    "recipient_id": recipient_id,
+                    "body": body,
+                    "created_at": now,
+                    "media_url": f"/api/media/{stored_media[0]}",
+                    "media_type": content_type,
+                }
+            }
+        finally:
+            if stored_media and not committed:
+                stored_media[3].unlink(missing_ok=True)
+            await file.close()
+
+    @app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
+    def register(payload: RegisterRequest, request: Request, response: Response):
+        email = payload.email
+        now = int(time.time())
+        client_ip = request.client.host if request.client else "unknown"
+        password_hash = PASSWORD_HASHER.hash(payload.password)
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            allowed = _allow_rate(
+                connection, config.auth_hash_secret, "register-ip", client_ip, now, 5, 3600
+            )
+            if not allowed:
+                connection.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many registration attempts. Try again later.",
+                )
+            existing_user = connection.execute(
+                "SELECT 1 FROM users WHERE lower(email) = lower(?)", (email,)
+            ).fetchone()
+            if existing_user is not None:
+                connection.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An account with this email already exists.",
+                )
+            username = _available_username(connection, payload.full_name)
+            try:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO users(email, full_name, role, created_at, username, password_hash)
+                    VALUES (?, ?, 'student', ?, ?, ?)
+                    """,
+                    (email, payload.full_name, now, username, password_hash),
+                )
+                connection.execute(
+                    "INSERT INTO profiles(user_id, updated_at) VALUES (?, ?)",
+                    (cursor.lastrowid, now),
+                )
+            except sqlite3.IntegrityError:
+                connection.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An account with this email already exists.",
+                ) from None
+            connection.commit()
+
+        user = {
+            "id": cursor.lastrowid,
+            "username": username,
+            "email": email,
+            "full_name": payload.full_name,
+            "role": "student",
+        }
+        response.set_cookie(
+            key="kshitij_session",
+            value=_sign_session(email, config, now),
+            max_age=config.jwt_ttl_seconds,
+            httponly=True,
+            secure=config.environment == "production",
+            samesite="strict",
+            path="/api",
+        )
+        return {"user": user, "username": username}
+
+    @app.post("/api/auth/login")
+    def login(payload: LoginRequest, request: Request, response: Response):
+        now = int(time.time())
+        client_ip = request.client.host if request.client else "unknown"
+        user: sqlite3.Row | None = None
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            allowed = _allow_rate(
+                connection, config.auth_hash_secret, "login-username", payload.username, now, 10, 900
+            ) and _allow_rate(
+                connection, config.auth_hash_secret, "login-ip", client_ip, now, 30, 900
+            )
+            if not allowed:
+                connection.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many login attempts. Try again later.",
+                )
+            user = connection.execute(
+                """
+                SELECT id, username, email, full_name, role, password_hash
+                FROM users WHERE lower(username) = lower(?)
+                """,
+                (payload.username,),
+            ).fetchone()
+            connection.commit()
+
+        password_hash = user["password_hash"] if user and user["password_hash"] else DUMMY_PASSWORD_HASH
+        try:
+            PASSWORD_HASHER.verify(password_hash, payload.password)
+            password_matches = user is not None and user["password_hash"] is not None
+        except (InvalidHashError, VerificationError, VerifyMismatchError):
+            password_matches = False
+        if not password_matches or user is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
+        auth_user = {key: user[key] for key in ("id", "username", "email", "full_name", "role")}
+        response.set_cookie(
+            key="kshitij_session",
+            value=_sign_session(user["email"], config, now),
+            max_age=config.jwt_ttl_seconds,
+            httponly=True,
+            secure=config.environment == "production",
+            samesite="strict",
+            path="/api",
+        )
+        return {"user": auth_user}
+
+    @app.get("/api/auth/me")
+    def get_current_user(user: dict = Depends(current_user)):
+        return {"user": user}
+
+    @app.post("/api/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
+    def logout(request: Request, response: Response, _user: dict = Depends(current_user)):
+        token = request.cookies.get("kshitij_session")
+        if token:
+            with _database_connection(config.database_path) as connection:
+                connection.execute(
+                    "INSERT OR REPLACE INTO revoked_sessions(session_hash, expires_at) VALUES (?, ?)",
+                    (
+                        _keyed_hash(config.auth_hash_secret, token),
+                        int(time.time()) + config.jwt_ttl_seconds,
+                    ),
+                )
+        response.delete_cookie(
+            key="kshitij_session",
+            httponly=True,
+            secure=config.environment == "production",
+            samesite="strict",
+            path="/api",
+        )
+        response.status_code = status.HTTP_204_NO_CONTENT
+        return response
+
+    @app.exception_handler(HTTPException)
+    async def http_exception_handler(request: Request, exc: HTTPException):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=exc.headers,
+        )
+
+    frontend_directory = BACKEND_DIR.parent / "dist"
+    if (frontend_directory / "index.html").is_file():
+        def serve_frontend(request: Request, requested_path: str = ""):
+            if requested_path == "api" or requested_path.startswith("api/"):
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
+            if request.method != "GET":
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+            requested_file = (frontend_directory / requested_path).resolve()
+            if not requested_file.is_relative_to(frontend_directory):
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
+            if requested_file.is_file():
+                return FileResponse(requested_file)
+            return FileResponse(frontend_directory / "index.html")
+
+        app.add_api_route("/", serve_frontend, methods=["GET"], include_in_schema=False)
+        app.add_api_route(
+            "/{requested_path:path}",
+            serve_frontend,
+            methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+            include_in_schema=False,
+        )
+
+    return app
+
+
+app = create_app()

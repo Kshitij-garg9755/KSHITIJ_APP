@@ -1,0 +1,84 @@
+KSHITIJ KO RUN KARNE KA TARIKA (WINDOWS)
+=========================================
+
+NOTE:
+Abhi project mein single Windows .exe file nahi bani hai. npm run build
+frontend ka web build banata hai, Windows .exe nahi. Filhaal app ko neeche
+diye gaye do PowerShell windows se chalayen.
+
+ZAROORI SOFTWARE
+----------------
+- Node.js 22 LTS aur npm
+- Python 3.12
+- Project folder: C:\Users\admin\Desktop\Kshitij
+
+PEHLI BAAR SETUP
+---------------
+1. PowerShell kholen aur frontend packages install karein:
+
+   Set-Location C:\Users\admin\Desktop\Kshitij
+   npm ci
+
+2. Backend setup karein:
+
+   Set-Location C:\Users\admin\Desktop\Kshitij\backend
+   py -3.12 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+3. Agar backend\.env file nahi hai, sample file copy karein:
+
+   Set-Location C:\Users\admin\Desktop\Kshitij\backend
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+
+4. backend\.env mein JWT_SECRET aur AUTH_HASH_SECRET ke liye alag random
+   values rakhein. Dono kam-se-kam 32 characters ke hone chahiye. Random
+   value banane ke liye ye command do baar chalayein:
+
+   py -3.12 -c "import secrets; print(secrets.token_urlsafe(32))"
+
+   Dono alag values .env mein paste karein. Password/secrets kisi ke saath
+   share na karein.
+
+APP HAR BAAR KAISE START KAREIN
+-------------------------------
+1. Pehli PowerShell window (Backend):
+
+   Set-Location C:\Users\admin\Desktop\Kshitij\backend
+   .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+   Window khuli rehni chahiye.
+
+2. Doosri PowerShell window (Frontend):
+
+   Set-Location C:\Users\admin\Desktop\Kshitij
+   npm run dev -- --host 127.0.0.1
+
+   Window khuli rehni chahiye.
+
+3. Browser mein ye address kholen:
+
+   http://127.0.0.1:5173
+
+Backend check karne ke liye:
+
+   http://127.0.0.1:8000/api/health
+
+App band karne ke liye dono PowerShell windows mein Ctrl+C dabayein.
+
+ACCOUNT
+-------
+Welcome page par Create account chunein. Naam, Gmail aur kam-se-kam
+12-character password dein. Registration ke baad mila username aur password
+login ke liye use karein. Is version mein email OTP nahi bheja jata.
+
+Agar "Authentication required" ya 401 dikhe, dobara login karein.
+
+TROUBLESHOOTING
+---------------
+- "py -3.12" nahi milta: Python 3.12 install karke naya PowerShell kholen.
+- "npm" nahi milta: Node.js install karke naya PowerShell kholen.
+- Port 8000 busy hai: purani backend window dhoondhkar Ctrl+C dabayein.
+- API nahi chalti: backend window ka error dekhein aur /api/health check karein.
+
+Database aur uploaded media backend\data folder mein hote hain. App ka data
+bachane ke liye is folder ko delete na karein.

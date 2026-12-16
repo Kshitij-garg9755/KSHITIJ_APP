@@ -1,0 +1,135 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --canvas: 17 17 23;
+  --surface: 27 27 38;
+  --elevated: 35 35 49;
+  --ink: 245 244 250;
+  --muted: 165 163 181;
+  --primary: 118 87 245;
+  --secondary: 155 133 255;
+  --line: 255 255 255;
+  --surface-shadow: 0 16px 40px rgba(0, 0, 0, 0.18);
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+:root.light {
+  color-scheme: light;
+  --canvas: 246 246 250;
+  --surface: 255 255 255;
+  --elevated: 255 255 255;
+  --ink: 32 32 43;
+  --muted: 119 118 135;
+  --primary: 118 87 245;
+  --secondary: 155 133 255;
+  --line: 233 232 240;
+  --surface-shadow: 0 16px 40px rgba(32, 32, 43, 0.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-width: 320px;
+  min-height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow-x: hidden;
+  background: rgb(var(--canvas));
+  color: rgb(var(--ink));
+  font-family: "Manrope", "Inter", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button,
+a {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:not(:disabled) {
+  touch-action: manipulation;
+}
+
+@media (hover: hover) {
+  button:not(:disabled):hover {
+    transition: filter 160ms var(--ease-out), transform 160ms var(--ease-out);
+  }
+}
+
+button:not(:disabled):active {
+  transform: scale(0.985);
+}
+
+::selection {
+  background: rgba(118, 87, 245, 0.35);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(165, 163, 181, 0.3);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.glass {
+  background: rgba(var(--surface), 0.82);
+  backdrop-filter: blur(18px);
+}
+
+.soft-shadow {
+  box-shadow: var(--surface-shadow);
+}
+
+.surface-lift {
+  transition: transform 220ms var(--ease-out), box-shadow 220ms var(--ease-out), border-color 220ms var(--ease-out);
+}
+
+@media (hover: hover) {
+  .surface-lift:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--surface-shadow);
+  }
+}
+
+.focus-ring:focus-visible {
+  outline: 3px solid rgba(118, 87, 245, 0.28);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
