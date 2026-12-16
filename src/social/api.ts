@@ -102,6 +102,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
+    if (response.status === 401) {
+      window.dispatchEvent(new Event("auth:session-expired"));
+    }
     const body = (await response.json().catch(() => null)) as { detail?: string } | null;
     throw new Error(body?.detail || "The request could not be completed.");
   }

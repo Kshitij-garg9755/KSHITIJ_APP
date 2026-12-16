@@ -10,6 +10,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import MagicMock, patch
 
+import httpx
+
 JWT_SECRET = "test-jwt-secret-that-is-long-enough-123456"
 AUTH_SECRET = "test-auth-secret-that-is-different-and-long-456"
 
@@ -19,7 +21,15 @@ os.environ.setdefault("AUTH_HASH_SECRET", AUTH_SECRET)
 from argon2 import extract_parameters
 from fastapi.testclient import TestClient
 
-from app.main import PASSWORD_HASHER, Settings, _postgres_statement, _send_password_reset_email, create_app
+from app.main import (
+    PASSWORD_HASHER,
+    Settings,
+    _postgres_statement,
+    _send_password_reset_email,
+    _sign_session,
+    _verify_session,
+    create_app,
+)
 
 
 class PasswordAuthTests(unittest.TestCase):
@@ -111,7 +121,7 @@ class PasswordAuthTests(unittest.TestCase):
         self.assertEqual(invalid.status_code, 401)
         self.assertEqual(invalid.json(), missing.json())
 
-    def test_password_reset_request_is_unavailable_without_gmail_smtp_configuration(self):
+    def test_password_reset_request_is_unavailable_without_brevo_configuration(self):
         response = self.client.post(
             "/api/auth/password-reset/request",
             json={"email": "student@gmail.com"},
@@ -122,8 +132,8 @@ class PasswordAuthTests(unittest.TestCase):
     def test_password_reset_email_link_is_single_use_and_revokes_active_sessions(self):
         settings = replace(
             self.settings,
-            gmail_smtp_username="sender@gmail.com",
-            gmail_app_password="test-app-password",
+            brevo_api_key="test-brevo-api-key",
+            mail_from_email="sender@gmail.com",
         )
         client = TestClient(create_app(settings))
         try:
@@ -188,31 +198,60 @@ class PasswordAuthTests(unittest.TestCase):
         finally:
             client.close()
 
-    def test_password_reset_email_uses_gmail_starttls_and_app_password(self):
+    def test_password_reset_email_uses_brevo_https_api(self):
         settings = replace(
             self.settings,
-            gmail_smtp_username="sender@gmail.com",
-            gmail_app_password="test-app-password",
+            brevo_api_key="test-brevo-api-key",
+            mail_from_email="sender@gmail.com",
         )
-        smtp_context = MagicMock()
-        smtp = smtp_context.__enter__.return_value
-        with patch("app.main.smtplib.SMTP", return_value=smtp_context) as smtp_factory:
+        response = MagicMock()
+        response.status_code = 201
+        with patch("app.main.httpx.post", return_value=response) as post:
             sent = _send_password_reset_email(
                 settings,
                 "student@gmail.com",
                 "https://example.test/password-reset?token=one-time-token",
             )
         self.assertTrue(sent)
-        smtp_factory.assert_called_once_with("smtp.gmail.com", 587, timeout=15)
-        smtp.starttls.assert_called_once()
-        smtp.login.assert_called_once_with("sender@gmail.com", "test-app-password")
-        smtp.send_message.assert_called_once()
+        post.assert_called_once_with(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={"accept": "application/json", "api-key": "test-brevo-api-key"},
+            json={
+                "sender": {"name": "KSHITIJ", "email": "sender@gmail.com"},
+                "to": [{"email": "student@gmail.com"}],
+                "subject": "Reset your KSHITIJ password",
+                "textContent": (
+                    "We received a request to reset your KSHITIJ password.\n\n"
+                    "Use this one-time link within 30 minutes:\n"
+                    "https://example.test/password-reset?token=one-time-token\n\n"
+                    "If you did not request this, you can ignore this email."
+                ),
+            },
+            timeout=15.0,
+        )
+
+    def test_password_reset_email_reports_brevo_http_failures(self):
+        settings = replace(
+            self.settings,
+            brevo_api_key="test-brevo-api-key",
+            mail_from_email="sender@gmail.com",
+        )
+        with patch(
+            "app.main.httpx.post",
+            side_effect=httpx.ConnectError("network unavailable"),
+        ):
+            sent = _send_password_reset_email(
+                settings,
+                "student@gmail.com",
+                "https://example.test/password-reset?token=one-time-token",
+            )
+        self.assertFalse(sent)
 
     def test_password_reset_delivery_failure_does_not_leave_an_active_token(self):
         settings = replace(
             self.settings,
-            gmail_smtp_username="sender@gmail.com",
-            gmail_app_password="test-app-password",
+            brevo_api_key="test-brevo-api-key",
+            mail_from_email="sender@gmail.com",
         )
         client = TestClient(create_app(settings))
         try:
@@ -316,6 +355,27 @@ class PasswordAuthTests(unittest.TestCase):
         self.assertEqual(self.register().status_code, 201)
         with patch("app.main.time.time", return_value=int(time.time()) + 901):
             self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+    def test_active_session_is_refreshed_before_expiry(self):
+        self.assertEqual(self.register().status_code, 201)
+        now = int(time.time())
+        old_cookie = _sign_session(
+            "student@gmail.com",
+            self.settings,
+            now=now - 800,
+        )
+        self.client.cookies.set("kshitij_session", old_cookie, path="/api")
+
+        response = self.client.get("/api/auth/me")
+
+        self.assertEqual(response.status_code, 200)
+        old_claims = _verify_session(old_cookie, self.settings)
+        refreshed_cookie = response.cookies.get("kshitij_session")
+        self.assertIsNotNone(refreshed_cookie)
+        new_claims = _verify_session(refreshed_cookie, self.settings)
+        self.assertIsNotNone(old_claims)
+        self.assertIsNotNone(new_claims)
+        self.assertGreater(new_claims["exp"], old_claims["exp"])
 
     def test_deactivation_hides_account_and_login_reactivates_it(self):
         self.assertEqual(self.register().status_code, 201)

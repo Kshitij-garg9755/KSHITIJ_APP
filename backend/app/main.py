@@ -9,17 +9,14 @@ import os
 import re
 import secrets
 import sqlite3
-import smtplib
-import ssl
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from email.message import EmailMessage
-from email.utils import formataddr
 from pathlib import Path
 from typing import Any
 
+import httpx
 import psycopg
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
@@ -34,6 +31,7 @@ from psycopg.rows import dict_row
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BACKEND_DIR / ".env")
 EMAIL_PATTERN = re.compile(r"^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@gmail\.com$", re.IGNORECASE)
+SENDER_EMAIL_PATTERN = re.compile(r"^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}$", re.IGNORECASE)
 USERNAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9._]{1,28}[a-z0-9])$")
 PASSWORD_HASHER = PasswordHasher()
 DUMMY_PASSWORD_HASH = PASSWORD_HASHER.hash(secrets.token_urlsafe(32))
@@ -65,8 +63,8 @@ class Settings:
     media_storage_path: str = ""
     firebase_service_account_json: str = ""
     firebase_service_account_file: str = ""
-    gmail_smtp_username: str = ""
-    gmail_app_password: str = ""
+    brevo_api_key: str = ""
+    mail_from_email: str = ""
     mail_from_name: str = "KSHITIJ"
 
     @classmethod
@@ -101,8 +99,8 @@ class Settings:
             media_storage_path=media_storage_path,
             firebase_service_account_json=os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip(),
             firebase_service_account_file=os.getenv("FIREBASE_SERVICE_ACCOUNT_FILE", "").strip(),
-            gmail_smtp_username=os.getenv("GMAIL_SMTP_USERNAME", "").strip().lower(),
-            gmail_app_password=re.sub(r"\s+", "", os.getenv("GMAIL_APP_PASSWORD", "")),
+            brevo_api_key=os.getenv("BREVO_API_KEY", "").strip(),
+            mail_from_email=os.getenv("MAIL_FROM_EMAIL", "").strip().lower(),
             mail_from_name=" ".join(os.getenv("MAIL_FROM_NAME", "KSHITIJ").split())[:80] or "KSHITIJ",
         )
 
@@ -1076,31 +1074,32 @@ def _load_firebase_service_account(settings: Settings) -> dict[str, Any] | None:
 
 def _send_password_reset_email(settings: Settings, recipient: str, reset_url: str) -> bool:
     if (
-        not settings.gmail_app_password
-        or not settings.gmail_smtp_username
-        or not EMAIL_PATTERN.fullmatch(settings.gmail_smtp_username)
+        not settings.brevo_api_key
+        or not SENDER_EMAIL_PATTERN.fullmatch(settings.mail_from_email)
     ):
-        LOGGER.error("Password reset email is not configured with a valid Gmail sender.")
+        LOGGER.error("Password reset email is not configured with a valid Brevo sender.")
         return False
 
-    message = EmailMessage()
-    message["Subject"] = "Reset your KSHITIJ password"
-    message["From"] = formataddr((settings.mail_from_name, settings.gmail_smtp_username))
-    message["To"] = recipient
-    message.set_content(
-        "We received a request to reset your KSHITIJ password.\n\n"
-        f"Use this one-time link within 30 minutes:\n{reset_url}\n\n"
-        "If you did not request this, you can ignore this email."
-    )
+    payload = {
+        "sender": {"name": settings.mail_from_name, "email": settings.mail_from_email},
+        "to": [{"email": recipient}],
+        "subject": "Reset your KSHITIJ password",
+        "textContent": (
+            "We received a request to reset your KSHITIJ password.\n\n"
+            f"Use this one-time link within 30 minutes:\n{reset_url}\n\n"
+            "If you did not request this, you can ignore this email."
+        ),
+    }
     try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
-            server.ehlo()
-            server.starttls(context=ssl.create_default_context())
-            server.ehlo()
-            server.login(settings.gmail_smtp_username, settings.gmail_app_password)
-            server.send_message(message)
-    except (OSError, smtplib.SMTPException):
-        LOGGER.exception("Password reset email delivery failed.")
+        response = httpx.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={"accept": "application/json", "api-key": settings.brevo_api_key},
+            json=payload,
+            timeout=15.0,
+        )
+        response.raise_for_status()
+    except httpx.HTTPError as error:
+        LOGGER.error("Password reset email delivery failed: %s", error)
         return False
     return True
 
@@ -1323,15 +1322,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         return response
 
-    def current_user(request: Request) -> dict:
+    def current_user(request: Request, response: Response) -> dict:
         token = request.cookies.get("kshitij_session")
         claims = _verify_session(token or "", config)
         if not claims:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+        now = int(time.time())
         with _database_connection(config.database_path) as connection:
             revoked = connection.execute(
                 "SELECT 1 FROM revoked_sessions WHERE session_hash = ? AND expires_at > ?",
-                (_keyed_hash(config.auth_hash_secret, token or ""), int(time.time())),
+                (_keyed_hash(config.auth_hash_secret, token or ""), now),
             ).fetchone()
             if revoked:
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
@@ -1350,6 +1350,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             or user["session_version"] != claims.get("sv", 0)
         ):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+        if claims["exp"] - now <= config.jwt_ttl_seconds // 2:
+            response.set_cookie(
+                key="kshitij_session",
+                value=_sign_session(user["email"], config, now, user["session_version"]),
+                max_age=config.jwt_ttl_seconds,
+                httponly=True,
+                secure=config.environment == "production",
+                samesite="strict",
+                path="/api",
+            )
         return {
             key: user[key]
             for key in ("id", "email", "full_name", "role", "username")
@@ -3255,10 +3265,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         background_tasks: BackgroundTasks,
     ):
         if (
-            not EMAIL_PATTERN.fullmatch(config.gmail_smtp_username)
-            or not config.gmail_app_password
+            not SENDER_EMAIL_PATTERN.fullmatch(config.mail_from_email)
+            or not config.brevo_api_key
         ):
-            LOGGER.error("Password reset was requested but Gmail SMTP is not configured.")
+            LOGGER.error("Password reset was requested but Brevo email is not configured.")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Password recovery is not configured yet. Please contact the app owner.",

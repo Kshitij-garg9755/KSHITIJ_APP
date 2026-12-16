@@ -9,6 +9,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    const handleExpiredSession = () => setUser(null);
+    window.addEventListener("auth:session-expired", handleExpiredSession);
     let active = true;
     authApi
       .currentUser()
@@ -27,6 +29,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       active = false;
+      window.removeEventListener("auth:session-expired", handleExpiredSession);
     };
   }, []);
 
