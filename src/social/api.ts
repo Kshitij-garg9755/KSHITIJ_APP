@@ -36,6 +36,8 @@ export type SocialProfile = SocialUser & {
   post_count: number;
   follower_count: number;
   following_count: number;
+  is_private: boolean;
+  can_view_content: boolean;
 };
 
 export type PostComment = {
@@ -108,6 +110,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const socialApi = {
+  getPrivacySettings: () => request<{ is_private: boolean }>("/me/privacy"),
+  updatePrivacySettings: (isPrivate: boolean) =>
+    request<{ is_private: boolean }>("/me/privacy", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_private: isPrivate }),
+    }),
+  listBlockedUsers: () => request<{ users: SocialUser[] }>("/me/blocked"),
+  blockUser: (userId: number) =>
+    request<{ blocked: boolean }>(`/users/${userId}/block`, { method: "POST" }),
+  unblockUser: (userId: number) =>
+    request<{ blocked: boolean; changed: boolean }>(`/users/${userId}/block`, { method: "DELETE" }),
   listPosts: (kind?: "post" | "reel", authorId?: number, postId?: number) => {
     const query = new URLSearchParams();
     if (kind) query.set("kind", kind);

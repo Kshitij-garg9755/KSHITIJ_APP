@@ -564,6 +564,7 @@ class SocialApiTests(unittest.TestCase):
         author = self.register(self.first, "author@gmail.com", "Author Student")
         follower = self.register(self.second, "follower@gmail.com", "Follower Student")
         self.register(self.third, "outsider@gmail.com", "Outsider")
+        self.assertEqual(self.first.patch("/api/me/privacy", json={"is_private": True}).status_code, 200)
         created = self.first.post("/api/posts", data={"kind": "post", "caption": "Only visible after follow"})
         post_id = created.json()["post"]["id"]
 
@@ -627,6 +628,7 @@ class SocialApiTests(unittest.TestCase):
         requester = self.register(self.first, "requester@gmail.com", "Follow Requester")
         target = self.register(self.second, "target@gmail.com", "Follow Target")
         self.register(self.third, "outsider@gmail.com", "Outsider")
+        self.assertEqual(self.second.patch("/api/me/privacy", json={"is_private": True}).status_code, 200)
 
         request = self.first.post(f"/api/users/{target['id']}/follow")
         self.assertEqual(request.json(), {"following": False, "requested": True})
@@ -704,6 +706,7 @@ class SocialApiTests(unittest.TestCase):
         owner = self.register(self.first, "owner@gmail.com", "Story Owner")
         follower = self.register(self.second, "follower@gmail.com", "Story Follower")
         self.register(self.third, "outsider@gmail.com", "Story Outsider")
+        self.assertEqual(self.first.patch("/api/me/privacy", json={"is_private": True}).status_code, 200)
         self.follow_and_accept(self.second, follower, self.first, owner)
         created = self.first.post(
             "/api/stories",
@@ -735,6 +738,123 @@ class SocialApiTests(unittest.TestCase):
         ).json()["story"]
         self.assertEqual(self.first.delete(f"/api/stories/{second_story['id']}").json(), {"deleted": True})
         self.assertEqual(self.first.get(second_story["media_url"]).status_code, 404)
+
+    def test_private_profiles_hide_posts_stories_and_media_until_follow_request_is_approved(self):
+        owner = self.register(self.first, "private-owner@gmail.com", "Private Owner")
+        follower = self.register(self.second, "approved-follower@gmail.com", "Approved Follower")
+        self.register(self.third, "outside-viewer@gmail.com", "Outside Viewer")
+        self.assertEqual(self.first.patch("/api/me/privacy", json={"is_private": True}).json(), {"is_private": True})
+
+        post = self.first.post(
+            "/api/posts",
+            data={"kind": "post", "caption": "Private post"},
+            files={"file": self.png_upload()},
+        ).json()["post"]
+        story = self.first.post(
+            "/api/stories",
+            data={"caption": "Private story"},
+            files={"file": self.png_upload()},
+        ).json()["story"]
+
+        profile = self.second.get(f"/api/profiles/{owner['username']}").json()["profile"]
+        self.assertTrue(profile["is_private"])
+        self.assertFalse(profile["can_view_content"])
+        self.assertEqual(self.second.get(f"/api/posts?author_id={owner['id']}").json()["posts"], [])
+        self.assertEqual(self.second.get("/api/stories").json()["stories"], [])
+        self.assertEqual(self.second.get(post["media_url"]).status_code, 404)
+        self.assertEqual(self.second.get(story["media_url"]).status_code, 404)
+
+        request = self.second.post(f"/api/users/{owner['id']}/follow")
+        self.assertEqual(request.json(), {"following": False, "requested": True})
+        self.assertEqual(self.second.get("/api/stories").json()["stories"], [])
+        self.assertEqual(
+            self.first.post(f"/api/follow-requests/{follower['id']}/accept").json(),
+            {"following": True, "accepted": True},
+        )
+        approved_profile = self.second.get(f"/api/profiles/{owner['username']}").json()["profile"]
+        self.assertTrue(approved_profile["can_view_content"])
+        self.assertEqual(self.second.get(f"/api/posts?author_id={owner['id']}").json()["posts"][0]["id"], post["id"])
+        self.assertEqual(self.second.get("/api/stories").json()["stories"][0]["id"], story["id"])
+        self.assertEqual(self.second.get(post["media_url"]).status_code, 200)
+        self.assertEqual(self.second.get(story["media_url"]).status_code, 200)
+        self.assertEqual(self.third.get(f"/api/posts?author_id={owner['id']}").json()["posts"], [])
+
+    def test_public_profiles_are_visible_and_changing_private_to_public_approves_pending_requests(self):
+        owner = self.register(self.first, "public-owner@gmail.com", "Public Owner")
+        follower = self.register(self.second, "pending-follower@gmail.com", "Pending Follower")
+        post = self.first.post("/api/posts", data={"kind": "post", "caption": "Public post"}).json()["post"]
+        self.assertEqual(self.second.get(f"/api/posts?author_id={owner['id']}").json()["posts"][0]["id"], post["id"])
+        self.assertTrue(self.second.get(f"/api/profiles/{owner['username']}").json()["profile"]["can_view_content"])
+        self.assertEqual(
+            self.second.post(f"/api/users/{owner['id']}/follow").json(),
+            {"following": True, "requested": False},
+        )
+
+        self.assertEqual(
+            self.second.delete(f"/api/users/{owner['id']}/follow").json(),
+            {"following": False, "requested": False},
+        )
+        self.assertEqual(self.first.patch("/api/me/privacy", json={"is_private": True}).status_code, 200)
+        self.assertEqual(
+            self.second.post(f"/api/users/{owner['id']}/follow").json(),
+            {"following": False, "requested": True},
+        )
+        self.assertEqual(self.first.patch("/api/me/privacy", json={"is_private": False}).json(), {"is_private": False})
+        self.assertTrue(self.second.get(f"/api/profiles/{owner['username']}").json()["profile"]["is_following"])
+        self.assertEqual(self.second.get(f"/api/posts?author_id={owner['id']}").json()["posts"][0]["id"], post["id"])
+        self.assertEqual(follower["id"], self.second.get("/api/auth/me").json()["user"]["id"])
+
+    def test_blocking_hides_profiles_content_messages_and_restores_them_on_unblock(self):
+        blocker = self.register(self.first, "blocker@gmail.com", "Blocker")
+        blocked = self.register(self.second, "blocked@gmail.com", "Blocked User")
+        self.follow_and_accept(self.first, blocker, self.second, blocked)
+        self.follow_and_accept(self.second, blocked, self.first, blocker)
+        post = self.second.post(
+            "/api/posts",
+            data={"kind": "post", "caption": "Blocked post"},
+            files={"file": self.png_upload()},
+        ).json()["post"]
+        message = self.first.post(
+            "/api/messages",
+            json={"recipient_id": blocked["id"], "body": "Existing chat"},
+        ).json()["message"]
+
+        self.assertEqual(self.first.post(f"/api/users/{blocked['id']}/block").json(), {"blocked": True})
+        self.assertEqual(self.first.get(f"/api/profiles/{blocked['username']}").status_code, 404)
+        self.assertEqual(self.second.get(f"/api/profiles/{blocker['username']}").status_code, 404)
+        self.assertEqual(self.first.get("/api/users?q=Blocked").json()["users"], [])
+        self.assertEqual(self.second.get("/api/users?q=Blocker").json()["users"], [])
+        self.assertNotIn(post["id"], [item["id"] for item in self.first.get("/api/posts").json()["posts"]])
+        self.assertEqual(self.first.get(post["media_url"]).status_code, 404)
+        self.assertEqual(self.first.get("/api/messages/users").json()["users"], [])
+        self.assertEqual(self.second.get("/api/messages/users").json()["users"], [])
+        self.assertEqual(self.first.get(f"/api/messages?with_user_id={blocked['id']}").status_code, 404)
+        self.assertEqual(self.second.get(f"/api/messages?with_user_id={blocker['id']}").status_code, 404)
+        self.assertEqual(
+            self.second.post(
+                "/api/messages",
+                json={"recipient_id": blocker["id"], "body": "Blocked message"},
+            ).status_code,
+            404,
+        )
+        self.assertEqual([item["id"] for item in self.first.get("/api/me/blocked").json()["users"]], [blocked["id"]])
+        self.assertEqual(self.first.delete(f"/api/users/{blocked['id']}/block").json(), {"blocked": False, "changed": True})
+        restored_profile = self.first.get(f"/api/profiles/{blocked['username']}").json()["profile"]
+        self.assertFalse(restored_profile["is_following"])
+        self.assertEqual(self.first.get(post["media_url"]).status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in self.first.get("/api/messages/users").json()["users"]],
+            [blocked["id"]],
+        )
+        restored = self.first.get(f"/api/messages?with_user_id={blocked['id']}").json()["messages"]
+        self.assertEqual([item["id"] for item in restored], [message["id"]])
+        self.assertEqual(
+            self.first.post(
+                "/api/messages",
+                json={"recipient_id": blocked["id"], "body": "Follow first"},
+            ).status_code,
+            403,
+        )
 
     def test_deactivated_account_and_owned_content_are_hidden_until_login(self):
         owner = self.register(self.first, "owner@gmail.com", "Account Owner")
@@ -827,6 +947,7 @@ class SocialApiTests(unittest.TestCase):
         owner = self.register(self.first, "owner@gmail.com", "Story Owner")
         follower = self.register(self.second, "follower@gmail.com", "Story Follower")
         self.register(self.third, "outsider@gmail.com", "Story Outsider")
+        self.assertEqual(self.first.patch("/api/me/privacy", json={"is_private": True}).status_code, 200)
         self.follow_and_accept(self.second, follower, self.first, owner)
         story = self.first.post(
             "/api/stories",

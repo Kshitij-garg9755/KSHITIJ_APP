@@ -154,6 +154,10 @@ class AccountActionRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class PrivacyUpdate(BaseModel):
+    is_private: bool
+
+
 class MessageCreate(BaseModel):
     recipient_id: int = Field(gt=0)
     body: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
@@ -332,7 +336,8 @@ def _initialize_database(database_path: str) -> None:
                 password_hash TEXT,
                 deactivated_at INTEGER,
                 deletion_requested_at INTEGER,
-                session_version INTEGER NOT NULL DEFAULT 0
+                session_version INTEGER NOT NULL DEFAULT 0,
+                is_private INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS otp_challenges (
                 id TEXT PRIMARY KEY,
@@ -420,6 +425,15 @@ def _initialize_database(database_path: str) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_follows_followed_created
                 ON follows(followed_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS user_blocks (
+                blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (blocker_id, blocked_id),
+                CHECK (blocker_id <> blocked_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked
+                ON user_blocks(blocked_id, blocker_id);
             CREATE TABLE IF NOT EXISTS post_likes (
                 post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -590,6 +604,9 @@ def _initialize_database(database_path: str) -> None:
             connection.execute(
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0"
             )
+            connection.execute(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_private INTEGER NOT NULL DEFAULT 0"
+            )
         else:
             if "deactivated_at" not in user_columns:
                 connection.execute("ALTER TABLE users ADD COLUMN deactivated_at INTEGER")
@@ -598,6 +615,10 @@ def _initialize_database(database_path: str) -> None:
             if "session_version" not in user_columns:
                 connection.execute(
                     "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0"
+                )
+            if "is_private" not in user_columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0"
                 )
         connection.execute(
             """
@@ -824,19 +845,84 @@ def _allow_rate(
     return True
 
 
-def _profile_data(connection: sqlite3.Connection, profile_user_id: int, viewer_id: int) -> dict:
+def _is_blocked(connection: sqlite3.Connection, first_user_id: int, second_user_id: int) -> bool:
+    if first_user_id == second_user_id:
+        return False
+    return connection.execute(
+        """
+        SELECT 1 FROM user_blocks
+        WHERE (blocker_id = ? AND blocked_id = ?)
+           OR (blocker_id = ? AND blocked_id = ?)
+        LIMIT 1
+        """,
+        (first_user_id, second_user_id, second_user_id, first_user_id),
+    ).fetchone() is not None
+
+
+def _require_visible_profile(
+    connection: sqlite3.Connection,
+    profile_user_id: int,
+    viewer_id: int,
+) -> sqlite3.Row:
     row = connection.execute(
         """
-        SELECT u.id, u.username, u.full_name, p.bio, p.website, p.avatar_media_id,
+        SELECT id, is_private FROM users
+        WHERE id = ? AND deactivated_at IS NULL AND deletion_requested_at IS NULL
+        """,
+        (profile_user_id,),
+    ).fetchone()
+    if row is None or _is_blocked(connection, profile_user_id, viewer_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+    return row
+
+
+def _can_view_profile_content(
+    connection: sqlite3.Connection,
+    profile_user_id: int,
+    viewer_id: int,
+) -> bool:
+    profile = _require_visible_profile(connection, profile_user_id, viewer_id)
+    if profile_user_id == viewer_id or not profile["is_private"]:
+        return True
+    return connection.execute(
+        "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
+        (viewer_id, profile_user_id),
+    ).fetchone() is not None
+
+
+def _require_profile_content(
+    connection: sqlite3.Connection,
+    profile_user_id: int,
+    viewer_id: int,
+) -> None:
+    if not _can_view_profile_content(connection, profile_user_id, viewer_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Content not found")
+
+
+def _profile_data(connection: sqlite3.Connection, profile_user_id: int, viewer_id: int) -> dict:
+    profile = _require_visible_profile(connection, profile_user_id, viewer_id)
+    row = connection.execute(
+        """
+        SELECT u.id, u.username, u.full_name, u.is_private, p.bio, p.website, p.avatar_media_id,
                (SELECT COUNT(*) FROM posts p JOIN users author ON author.id = p.author_id
                 WHERE p.author_id = u.id
                   AND author.deactivated_at IS NULL AND author.deletion_requested_at IS NULL) AS post_count,
                (SELECT COUNT(*) FROM follows f JOIN users follower ON follower.id = f.follower_id
                 WHERE f.followed_id = u.id
-                  AND follower.deactivated_at IS NULL AND follower.deletion_requested_at IS NULL) AS follower_count,
+                  AND follower.deactivated_at IS NULL AND follower.deletion_requested_at IS NULL
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = follower.id AND b.blocked_id = u.id)
+                         OR (b.blocker_id = u.id AND b.blocked_id = follower.id)
+                  )) AS follower_count,
                (SELECT COUNT(*) FROM follows f JOIN users followed ON followed.id = f.followed_id
                 WHERE f.follower_id = u.id
-                  AND followed.deactivated_at IS NULL AND followed.deletion_requested_at IS NULL) AS following_count,
+                  AND followed.deactivated_at IS NULL AND followed.deletion_requested_at IS NULL
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = followed.id AND b.blocked_id = u.id)
+                         OR (b.blocker_id = u.id AND b.blocked_id = followed.id)
+                  )) AS following_count,
                EXISTS(
                    SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = u.id
                ) AS is_following,
@@ -847,7 +933,6 @@ def _profile_data(connection: sqlite3.Connection, profile_user_id: int, viewer_i
         FROM users u
         LEFT JOIN profiles p ON p.user_id = u.id
         WHERE u.id = ?
-          AND u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL
         """,
         (viewer_id, viewer_id, profile_user_id),
     ).fetchone()
@@ -855,6 +940,8 @@ def _profile_data(connection: sqlite3.Connection, profile_user_id: int, viewer_i
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
     result = dict(row)
     result["avatar_url"] = f"/api/media/{result.pop('avatar_media_id')}" if result.get("avatar_media_id") else None
+    result["is_private"] = bool(result["is_private"])
+    result["can_view_content"] = _can_view_profile_content(connection, profile_user_id, viewer_id)
     result["is_following"] = bool(result["is_following"])
     result["follow_requested"] = bool(result["follow_requested"])
     return result
@@ -866,7 +953,7 @@ def _user_summary(row: sqlite3.Row) -> dict:
         "username": row["username"],
         "full_name": row["full_name"],
         "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
-        "is_following": bool(row["is_following"]),
+        "is_following": bool(row["is_following"]) if "is_following" in row.keys() else False,
         "follow_requested": bool(row["follow_requested"]) if "follow_requested" in row.keys() else False,
     }
 
@@ -896,8 +983,25 @@ def _create_notification(
                   AND actor.deactivated_at IS NULL
                   AND actor.deletion_requested_at IS NULL
             )
+            AND NOT EXISTS(
+              SELECT 1 FROM user_blocks
+              WHERE (blocker_id = ? AND blocked_id = ?)
+                 OR (blocker_id = ? AND blocked_id = ?)
+            )
             """,
-            (recipient_id, actor_id, kind, post_id, created_at, recipient_id, actor_id),
+            (
+              recipient_id,
+              actor_id,
+              kind,
+              post_id,
+              created_at,
+              recipient_id,
+              actor_id,
+              recipient_id,
+              actor_id,
+              actor_id,
+              recipient_id,
+            ),
         )
         return result.rowcount > 0
     return False
@@ -975,11 +1079,12 @@ def _send_push_notification(
                 "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
                 (recipient_id, actor_id),
             ).fetchone() is not None
+            blocked = _is_blocked(connection, recipient_id, actor_id)
     except sqlite3.Error:
         LOGGER.exception("Could not load push notification recipients.")
         return
 
-    if not tokens or actor is None:
+    if not tokens or actor is None or blocked:
         return
 
     actor_name = actor["full_name"]
@@ -1162,6 +1267,114 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def health():
         return {"status": "ok"}
 
+    @app.get("/api/me/privacy")
+    def get_privacy_settings(user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            row = connection.execute(
+                "SELECT is_private FROM users WHERE id = ?", (user["id"],)
+            ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+        return {"is_private": bool(row["is_private"])}
+
+    @app.patch("/api/me/privacy")
+    def update_privacy_settings(payload: PrivacyUpdate, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE users SET is_private = ? WHERE id = ?",
+                (int(payload.is_private), user["id"]),
+            )
+            if not payload.is_private:
+                pending = connection.execute(
+                    """
+                    SELECT requester_id, notification_id FROM follow_requests
+                    WHERE target_id = ? AND status = 'pending'
+                    """,
+                    (user["id"],),
+                ).fetchall()
+                for request in pending:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO follows(follower_id, followed_id, created_at) VALUES (?, ?, ?)",
+                        (request["requester_id"], user["id"], now),
+                    )
+                    connection.execute(
+                        "UPDATE follow_requests SET status = 'accepted' WHERE notification_id = ?",
+                        (request["notification_id"],),
+                    )
+                    connection.execute(
+                        "UPDATE notifications SET read_at = COALESCE(read_at, ?) WHERE id = ?",
+                        (now, request["notification_id"]),
+                    )
+            connection.commit()
+        return {"is_private": payload.is_private}
+
+    @app.get("/api/me/blocked")
+    def list_blocked_users(user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT u.id, u.username, u.full_name, p.avatar_media_id
+                FROM user_blocks b
+                JOIN users u ON u.id = b.blocked_id
+                LEFT JOIN profiles p ON p.user_id = u.id
+                WHERE b.blocker_id = ?
+                ORDER BY b.created_at DESC
+                """,
+                (user["id"],),
+            ).fetchall()
+        return {"users": [_user_summary(row) for row in rows]}
+
+    @app.post("/api/users/{target_user_id}/block")
+    def block_user(target_user_id: int, user: dict = Depends(current_user)):
+        if target_user_id == user["id"]:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="You cannot block yourself")
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            target = connection.execute(
+                """
+                SELECT id FROM users
+                WHERE id = ? AND deactivated_at IS NULL AND deletion_requested_at IS NULL
+                """,
+                (target_user_id,),
+            ).fetchone()
+            if target is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+            connection.execute(
+                "INSERT OR IGNORE INTO user_blocks(blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+                (user["id"], target_user_id, now),
+            )
+            connection.execute(
+                """
+                DELETE FROM follows
+                WHERE (follower_id = ? AND followed_id = ?)
+                   OR (follower_id = ? AND followed_id = ?)
+                """,
+                (user["id"], target_user_id, target_user_id, user["id"]),
+            )
+            connection.execute(
+                """
+                DELETE FROM notifications
+                WHERE (recipient_id = ? AND actor_id = ?)
+                   OR (recipient_id = ? AND actor_id = ?)
+                """,
+                (user["id"], target_user_id, target_user_id, user["id"]),
+            )
+            connection.commit()
+        return {"blocked": True}
+
+    @app.delete("/api/users/{target_user_id}/block")
+    def unblock_user(target_user_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            result = connection.execute(
+                "DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?",
+                (user["id"], target_user_id),
+            )
+        return {"blocked": False, "changed": result.rowcount > 0}
+
     @app.get("/api/users")
     def list_users(
         q: str = Query(default="", max_length=50),
@@ -1185,11 +1398,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 LEFT JOIN profiles p ON p.user_id = u.id
                 WHERE u.id <> ?
                   AND u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = ? AND b.blocked_id = u.id)
+                         OR (b.blocker_id = u.id AND b.blocked_id = ?)
+                  )
                   AND (? = '' OR u.full_name LIKE ? OR u.username LIKE ?)
                 ORDER BY u.full_name COLLATE NOCASE
                 LIMIT ?
                 """,
-                (user["id"], user["id"], user["id"], q.strip(), search, search, limit),
+                (
+                    user["id"], user["id"], user["id"], user["id"], user["id"],
+                    q.strip(), search, search, limit,
+                ),
             ).fetchall()
         return {
             "users": [
@@ -1318,6 +1539,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()
             if target is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+            _require_visible_profile(connection, target["id"], user["id"])
             rows = connection.execute(
                 """
                 SELECT u.id, u.username, u.full_name, p.avatar_media_id,
@@ -1330,9 +1552,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 LEFT JOIN profiles p ON p.user_id = u.id
                 WHERE f.followed_id = ?
                   AND u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = u.id AND b.blocked_id = ?)
+                         OR (b.blocker_id = ? AND b.blocked_id = u.id)
+                         OR (b.blocker_id = u.id AND b.blocked_id = ?)
+                         OR (b.blocker_id = ? AND b.blocked_id = u.id)
+                  )
                 ORDER BY f.created_at DESC
                 """,
-                (user["id"], target["id"]),
+                (user["id"], target["id"], target["id"], target["id"], user["id"], user["id"]),
             ).fetchall()
         return {"users": [_user_summary(row) for row in rows]}
 
@@ -1349,6 +1578,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()
             if target is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+            _require_visible_profile(connection, target["id"], user["id"])
             rows = connection.execute(
                 """
                 SELECT u.id, u.username, u.full_name, p.avatar_media_id,
@@ -1361,9 +1591,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 LEFT JOIN profiles p ON p.user_id = u.id
                 WHERE f.follower_id = ?
                   AND u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = u.id AND b.blocked_id = ?)
+                         OR (b.blocker_id = ? AND b.blocked_id = u.id)
+                         OR (b.blocker_id = u.id AND b.blocked_id = ?)
+                         OR (b.blocker_id = ? AND b.blocked_id = u.id)
+                  )
                 ORDER BY f.created_at DESC
                 """,
-                (user["id"], target["id"]),
+                (user["id"], target["id"], target["id"], target["id"], user["id"], user["id"]),
             ).fetchall()
         return {"users": [_user_summary(row) for row in rows]}
 
@@ -1376,12 +1613,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             connection.execute("BEGIN IMMEDIATE")
             target = connection.execute(
                 """
-                SELECT id FROM users
+                SELECT id, is_private FROM users
                 WHERE id = ? AND deactivated_at IS NULL AND deletion_requested_at IS NULL
                 """,
                 (target_user_id,),
             ).fetchone()
             if target is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+            if _is_blocked(connection, user["id"], target_user_id):
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
             already_following = connection.execute(
@@ -1406,6 +1646,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ):
                 connection.commit()
                 raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Follow rate limit reached")
+            if not target["is_private"]:
+                connection.execute(
+                    "INSERT INTO follows(follower_id, followed_id, created_at) VALUES (?, ?, ?)",
+                    (user["id"], target_user_id, now),
+                )
+                connection.commit()
+                return {"following": True, "requested": False}
             notification = connection.execute(
                 """
                 INSERT INTO notifications(recipient_id, actor_id, kind, created_at)
@@ -1640,13 +1887,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 WHERE s.expires_at > ?
                   AND u.deactivated_at IS NULL
                   AND u.deletion_requested_at IS NULL
-                  AND (s.author_id = ? OR EXISTS(
+                  AND (s.author_id = ? OR u.is_private = 0 OR EXISTS(
                       SELECT 1 FROM follows f
                       WHERE f.follower_id = ? AND f.followed_id = s.author_id
                   ))
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = ? AND b.blocked_id = s.author_id)
+                         OR (b.blocker_id = s.author_id AND b.blocked_id = ?)
+                  )
                 ORDER BY s.author_id, s.created_at
                 """,
-                (user["id"], now, user["id"], user["id"]),
+                (user["id"], now, user["id"], user["id"], user["id"], user["id"]),
             ).fetchall()
         return {
             "stories": [
@@ -1777,14 +2029,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         AND owner.deactivated_at IS NULL
                         AND owner.deletion_requested_at IS NULL
                   )
-                  AND (s.author_id = ? OR EXISTS(
-                      SELECT 1 FROM follows f
-                      WHERE f.follower_id = ? AND f.followed_id = s.author_id
-                  ))
                 """,
-                (story_id, now, user["id"], user["id"]),
+                (story_id, now),
             ).fetchone()
             if story is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            if not _can_view_profile_content(connection, story["author_id"], user["id"]):
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
             if not _allow_rate(
@@ -1813,7 +2064,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with _database_connection(config.database_path) as connection:
             story = connection.execute(
                 """
-                SELECT s.id FROM stories s
+                SELECT s.id, s.author_id FROM stories s
                 WHERE s.id = ? AND s.expires_at > ?
                   AND EXISTS(
                       SELECT 1 FROM users owner
@@ -1821,15 +2072,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         AND owner.deactivated_at IS NULL
                         AND owner.deletion_requested_at IS NULL
                   )
-                  AND (s.author_id = ? OR EXISTS(
-                      SELECT 1 FROM follows f
-                      WHERE f.follower_id = ? AND f.followed_id = s.author_id
-                  ))
                 """,
-                (story_id, now, user["id"], user["id"]),
+                (story_id, now),
             ).fetchone()
             if story is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            _require_profile_content(connection, story["author_id"], user["id"])
             connection.execute(
                 "DELETE FROM story_likes WHERE story_id = ? AND user_id = ?", (story_id, user["id"])
             )
@@ -1853,7 +2101,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with _database_connection(config.database_path) as connection:
             story = connection.execute(
                 """
-                SELECT s.id FROM stories s
+                SELECT s.id, s.author_id FROM stories s
                 WHERE s.id = ? AND s.expires_at > ?
                   AND EXISTS(
                       SELECT 1 FROM users owner
@@ -1861,15 +2109,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         AND owner.deactivated_at IS NULL
                         AND owner.deletion_requested_at IS NULL
                   )
-                  AND (s.author_id = ? OR EXISTS(
-                      SELECT 1 FROM follows f
-                      WHERE f.follower_id = ? AND f.followed_id = s.author_id
-                  ))
                 """,
-                (story_id, now, user["id"], user["id"]),
+                (story_id, now),
             ).fetchone()
             if story is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            _require_profile_content(connection, story["author_id"], user["id"])
             rows = connection.execute(
                 """
                 SELECT c.id, c.story_id, c.author_id, u.username AS author_username,
@@ -1878,9 +2123,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 WHERE c.story_id = ?
                   AND u.deactivated_at IS NULL
                   AND u.deletion_requested_at IS NULL
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = u.id AND b.blocked_id = ?)
+                         OR (b.blocker_id = ? AND b.blocked_id = u.id)
+                  )
                 ORDER BY c.id DESC LIMIT ?
                 """,
-                (story_id, limit),
+                (story_id, user["id"], user["id"], limit),
             ).fetchall()
         return {"comments": [dict(row) for row in reversed(rows)]}
 
@@ -1899,14 +2149,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         AND owner.deactivated_at IS NULL
                         AND owner.deletion_requested_at IS NULL
                   )
-                  AND (s.author_id = ? OR EXISTS(
-                      SELECT 1 FROM follows f
-                      WHERE f.follower_id = ? AND f.followed_id = s.author_id
-                  ))
                 """,
-                (story_id, now, user["id"], user["id"]),
+                (story_id, now),
             ).fetchone()
             if story is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            if not _can_view_profile_content(connection, story["author_id"], user["id"]):
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
             if not _allow_rate(
@@ -1941,15 +2190,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if kind is not None and kind not in {"post", "reel"}:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid post type")
         filters: list[str] = [
-            "u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL"
+            "u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL",
+            "(p.author_id = ? OR u.is_private = 0 OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = p.author_id))",
+            "NOT EXISTS(SELECT 1 FROM user_blocks b WHERE (b.blocker_id = ? AND b.blocked_id = p.author_id) OR (b.blocker_id = p.author_id AND b.blocked_id = ?))",
         ]
-        parameters: list[object] = []
-        if author_id is None:
-            filters.append(
-                "(p.author_id = ? OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = p.author_id))"
-            )
-            parameters.extend((user["id"], user["id"]))
-        else:
+        parameters: list[object] = [user["id"], user["id"], user["id"], user["id"]]
+        if author_id is not None:
             filters.append("p.author_id = ?")
             parameters.append(author_id)
         if post_id is not None:
@@ -2141,6 +2387,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if post is None:
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            if not _can_view_profile_content(connection, post["author_id"], user["id"]):
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
             if not _allow_rate(
                 connection, config.auth_hash_secret, "post-like-user", str(user["id"]), now, 120, 3600
             ):
@@ -2173,7 +2422,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with _database_connection(config.database_path) as connection:
             post = connection.execute(
                 """
-                SELECT p.id FROM posts p JOIN users owner ON owner.id = p.author_id
+                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
                 WHERE p.id = ? AND owner.deactivated_at IS NULL
                   AND owner.deletion_requested_at IS NULL
                 """,
@@ -2181,6 +2430,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()
             if post is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            _require_profile_content(connection, post["author_id"], user["id"])
             connection.execute(
                 "DELETE FROM post_likes WHERE post_id = ? AND user_id = ?", (post_id, user["id"])
             )
@@ -2198,12 +2448,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def list_post_comments(
         post_id: int,
         limit: int = Query(default=50, ge=1, le=100),
-        _user: dict = Depends(current_user),
+        user: dict = Depends(current_user),
     ):
         with _database_connection(config.database_path) as connection:
             post = connection.execute(
                 """
-                SELECT p.id FROM posts p JOIN users owner ON owner.id = p.author_id
+                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
                 WHERE p.id = ? AND owner.deactivated_at IS NULL
                   AND owner.deletion_requested_at IS NULL
                 """,
@@ -2211,6 +2461,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()
             if post is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            _require_profile_content(connection, post["author_id"], user["id"])
             rows = connection.execute(
                 """
                 SELECT c.id, c.post_id, c.author_id, u.username AS author_username,
@@ -2219,9 +2470,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 WHERE c.post_id = ?
                   AND u.deactivated_at IS NULL
                   AND u.deletion_requested_at IS NULL
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = u.id AND b.blocked_id = ?)
+                         OR (b.blocker_id = ? AND b.blocked_id = u.id)
+                  )
                 ORDER BY c.id DESC LIMIT ?
                 """,
-                (post_id, limit),
+                (post_id, user["id"], user["id"], limit),
             ).fetchall()
         return {"comments": [dict(row) for row in reversed(rows)]}
 
@@ -2239,6 +2495,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (post_id,),
             ).fetchone()
             if post is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            if not _can_view_profile_content(connection, post["author_id"], user["id"]):
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
             if not _allow_rate(
@@ -2272,8 +2531,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with _database_connection(config.database_path) as connection:
             media = connection.execute(
                 """
-                SELECT ma.storage_name, ma.content_type,
+                SELECT ma.storage_name, ma.content_type, ma.owner_id,
                        EXISTS(SELECT 1 FROM messages dm WHERE dm.media_id = ma.id) AS is_message_attachment,
+                       EXISTS(SELECT 1 FROM posts post WHERE post.media_id = ma.id) AS is_post_media,
+                       EXISTS(SELECT 1 FROM stories story WHERE story.media_id = ma.id) AS is_story_media,
+                       EXISTS(SELECT 1 FROM profiles profile WHERE profile.avatar_media_id = ma.id) AS is_profile_avatar,
                        EXISTS(
                            SELECT 1 FROM messages dm
                            WHERE dm.media_id = ma.id AND (dm.sender_id = ? OR dm.recipient_id = ?)
@@ -2293,6 +2555,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                  SELECT 1 FROM message_hidden_for mh
                                  WHERE mh.message_id = dm.id AND mh.user_id = ?
                              )
+                             AND NOT EXISTS(
+                                 SELECT 1 FROM user_blocks b
+                                 WHERE (b.blocker_id = dm.sender_id AND b.blocked_id = dm.recipient_id)
+                                    OR (b.blocker_id = dm.recipient_id AND b.blocked_id = dm.sender_id)
+                             )
                        ) AS can_view_message_attachment
                 FROM media_assets ma
                 JOIN users owner ON owner.id = ma.owner_id
@@ -2301,9 +2568,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """,
                 (user["id"], user["id"], user["id"], media_id),
             ).fetchone()
+            can_view_content = True
+            can_view_avatar = True
+            if media is not None and (media["is_post_media"] or media["is_story_media"]):
+                can_view_content = _can_view_profile_content(connection, media["owner_id"], user["id"])
+            elif media is not None and media["is_profile_avatar"]:
+                can_view_avatar = not _is_blocked(connection, media["owner_id"], user["id"])
         if (
             media is None
             or (media["is_message_attachment"] and not media["can_view_message_attachment"])
+            or not can_view_content
+            or not can_view_avatar
+            or (
+                media["owner_id"] != user["id"]
+                and not media["is_message_attachment"]
+                and not media["is_post_media"]
+                and not media["is_story_media"]
+                and not media["is_profile_avatar"]
+            )
             or Path(media["storage_name"]).name != media["storage_name"]
         ):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found")
@@ -2369,16 +2651,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """
                 SELECT u.id, u.username, u.full_name, p.avatar_media_id,
                        CASE WHEN up.last_seen_at >= ? THEN 1 ELSE 0 END AS is_online
-                FROM follows f
-                JOIN users u ON u.id = f.followed_id
+                FROM users u
                 LEFT JOIN profiles p ON p.user_id = u.id
                 LEFT JOIN user_presence up ON up.user_id = u.id
-                WHERE f.follower_id = ?
-                  AND u.deactivated_at IS NULL
+                WHERE u.deactivated_at IS NULL
                   AND u.deletion_requested_at IS NULL
+                  AND (
+                      EXISTS(
+                          SELECT 1 FROM follows f
+                          WHERE f.follower_id = ? AND f.followed_id = u.id
+                      )
+                      OR EXISTS(
+                          SELECT 1 FROM messages dm
+                          WHERE ((dm.sender_id = ? AND dm.recipient_id = u.id)
+                             OR (dm.sender_id = u.id AND dm.recipient_id = ?))
+                            AND NOT EXISTS(
+                                SELECT 1 FROM message_hidden_for mh
+                                WHERE mh.message_id = dm.id AND mh.user_id = ?
+                            )
+                      )
+                  )
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = ? AND b.blocked_id = u.id)
+                         OR (b.blocker_id = u.id AND b.blocked_id = ?)
+                  )
                 ORDER BY u.full_name COLLATE NOCASE LIMIT 500
                 """,
-                (online_since, user["id"]),
+                (online_since, user["id"], user["id"], user["id"], user["id"], user["id"], user["id"]),
             ).fetchall()
         return {
             "users": [
@@ -2402,6 +2702,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if with_user_id == user["id"]:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Cannot message yourself")
         with _database_connection(config.database_path) as connection:
+            if _is_blocked(connection, user["id"], with_user_id):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
             follows_recipient = connection.execute(
                 """
                 SELECT 1 FROM follows f JOIN users recipient ON recipient.id = f.followed_id
@@ -2412,10 +2714,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (user["id"], with_user_id),
             ).fetchone()
             if follows_recipient is None:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Follow this user before viewing messages",
-                )
+                previous_message = connection.execute(
+                    """
+                    SELECT 1 FROM messages m
+                    WHERE ((m.sender_id = ? AND m.recipient_id = ?)
+                       OR (m.sender_id = ? AND m.recipient_id = ?))
+                      AND NOT EXISTS(
+                          SELECT 1 FROM message_hidden_for mh
+                          WHERE mh.message_id = m.id AND mh.user_id = ?
+                      )
+                    LIMIT 1
+                    """,
+                    (user["id"], with_user_id, with_user_id, user["id"], user["id"]),
+                ).fetchone()
+                if previous_message is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Follow this user before viewing messages",
+                    )
             rows = connection.execute(
                 """
                 SELECT m.id, m.sender_id, m.recipient_id, m.body, m.created_at,
@@ -2558,6 +2874,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if recipient is None:
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
+            if _is_blocked(connection, user["id"], payload.recipient_id):
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
             follows_recipient = connection.execute(
                 "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
                 (user["id"], payload.recipient_id),
@@ -2615,6 +2934,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if recipient is None:
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
+            if _is_blocked(connection, user["id"], recipient_id):
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
             follows_recipient = connection.execute(
                 "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
                 (user["id"], recipient_id),
@@ -2646,6 +2968,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     """,
                     (recipient_id,),
                 ).fetchone() is None:
+                    connection.rollback()
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
+                if _is_blocked(connection, user["id"], recipient_id):
                     connection.rollback()
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
                 follows_recipient = connection.execute(

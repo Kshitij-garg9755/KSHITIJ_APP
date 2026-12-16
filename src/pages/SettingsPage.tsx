@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "@/auth/useAuth";
 import { useThemeStore, type ThemeMode } from "@/stores/themeStore";
@@ -13,11 +13,13 @@ import {
   LogOut,
   Palette,
   PauseCircle,
+  Search,
   Shield,
   Trash2,
   UserRound,
 } from "lucide-react";
 import { authApi } from "@/auth/api";
+import { socialApi, type SocialUser } from "@/social/api";
 
 const sections = [
   { icon: UserRound, label: "Account", detail: "Profile and personal information" },
@@ -33,15 +35,26 @@ const themeOptions: { mode: ThemeMode; detail: string }[] = [
   { mode: "system", detail: "Match your device" },
 ];
 
-function PreferenceSwitch({ checked, label, onChange }: { checked: boolean; label: string; onChange: () => void }) {
+function PreferenceSwitch({
+  checked,
+  label,
+  onChange,
+  disabled = false,
+}: {
+  checked: boolean;
+  label: string;
+  onChange: () => void;
+  disabled?: boolean;
+}) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      disabled={disabled}
       onClick={onChange}
-      className={`relative h-7 w-12 shrink-0 rounded-full p-1 transition-colors focus-ring ${checked ? "bg-primary" : "bg-elevated"}`}
+      className={`relative h-7 w-12 shrink-0 rounded-full p-1 transition-colors focus-ring disabled:cursor-wait disabled:opacity-60 ${checked ? "bg-primary" : "bg-elevated"}`}
     >
       <span className={`block h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${checked ? "translate-x-5" : ""}`} />
     </button>
@@ -56,17 +69,105 @@ export function SettingsPage() {
   const [logoutError, setLogoutError] = useState("");
   const [language, setLanguage] = useState(() => localStorage.getItem("kshitij-language") === "Hindi" ? "Hindi" : "English");
   const [selectedSection, setSelectedSection] = useState<string | null>(null);
-  const [privacyPrivate, setPrivacyPrivate] = useState(() => localStorage.getItem("kshitij-settings-private-profile") === "true");
+  const [privacyPrivate, setPrivacyPrivate] = useState(false);
+  const [privacyLoading, setPrivacyLoading] = useState(false);
+  const [privacySaving, setPrivacySaving] = useState(false);
+  const [privacyError, setPrivacyError] = useState("");
+  const [blockedUsers, setBlockedUsers] = useState<SocialUser[]>([]);
+  const [blockQuery, setBlockQuery] = useState("");
+  const [searchedBlockQuery, setSearchedBlockQuery] = useState("");
+  const [blockResults, setBlockResults] = useState<SocialUser[]>([]);
+  const [blockSearchLoading, setBlockSearchLoading] = useState(false);
+  const [blockingUserId, setBlockingUserId] = useState<number | null>(null);
   const [notificationsEnabled, setNotificationsEnabled] = useState(() => localStorage.getItem("kshitij-settings-notifications") !== "false");
   const [accountAction, setAccountAction] = useState<"deactivate" | "delete" | null>(null);
   const [accountPassword, setAccountPassword] = useState("");
   const [accountActionError, setAccountActionError] = useState("");
   const [accountActionPending, setAccountActionPending] = useState(false);
 
-  const updatePrivacy = () => {
+  useEffect(() => {
+    if (selectedSection !== "Privacy") return;
+    let active = true;
+    setPrivacyLoading(true);
+    setPrivacyError("");
+    Promise.all([socialApi.getPrivacySettings(), socialApi.listBlockedUsers()])
+      .then(([settings, blocked]) => {
+        if (!active) return;
+        setPrivacyPrivate(settings.is_private);
+        setBlockedUsers(blocked.users);
+      })
+      .catch((requestError: unknown) => {
+        if (active) {
+          setPrivacyError(requestError instanceof Error ? requestError.message : "Could not load privacy settings.");
+        }
+      })
+      .finally(() => {
+        if (active) setPrivacyLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedSection]);
+
+  const updatePrivacy = async () => {
     const next = !privacyPrivate;
-    localStorage.setItem("kshitij-settings-private-profile", String(next));
-    setPrivacyPrivate(next);
+    setPrivacyError("");
+    setPrivacySaving(true);
+    try {
+      const settings = await socialApi.updatePrivacySettings(next);
+      setPrivacyPrivate(settings.is_private);
+    } catch (requestError) {
+      setPrivacyError(requestError instanceof Error ? requestError.message : "Could not update your privacy settings.");
+    } finally {
+      setPrivacySaving(false);
+    }
+  };
+
+  const searchUsersToBlock = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const query = blockQuery.trim();
+    if (!query) {
+      setBlockResults([]);
+      return;
+    }
+    setPrivacyError("");
+    setBlockSearchLoading(true);
+    try {
+      const result = await socialApi.listUsers(query, 20);
+      setBlockResults(result.users);
+      setSearchedBlockQuery(query);
+    } catch (requestError) {
+      setPrivacyError(requestError instanceof Error ? requestError.message : "Could not search accounts.");
+    } finally {
+      setBlockSearchLoading(false);
+    }
+  };
+
+  const blockUser = async (account: SocialUser) => {
+    setPrivacyError("");
+    setBlockingUserId(account.id);
+    try {
+      await socialApi.blockUser(account.id);
+      setBlockedUsers((current) => [account, ...current.filter((item) => item.id !== account.id)]);
+      setBlockResults((current) => current.filter((item) => item.id !== account.id));
+    } catch (requestError) {
+      setPrivacyError(requestError instanceof Error ? requestError.message : "Could not block this account.");
+    } finally {
+      setBlockingUserId(null);
+    }
+  };
+
+  const unblockUser = async (account: SocialUser) => {
+    setPrivacyError("");
+    setBlockingUserId(account.id);
+    try {
+      await socialApi.unblockUser(account.id);
+      setBlockedUsers((current) => current.filter((item) => item.id !== account.id));
+    } catch (requestError) {
+      setPrivacyError(requestError instanceof Error ? requestError.message : "Could not unblock this account.");
+    } finally {
+      setBlockingUserId(null);
+    }
   };
 
   const updateNotifications = () => {
@@ -277,13 +378,84 @@ export function SettingsPage() {
             </>
           ) : selectedSection === "Privacy" ? (
             <>
+              {privacyError && <p role="alert" className="mb-4 rounded-xl border border-red-400/20 bg-red-400/10 px-3 py-2 text-xs text-red-400">{privacyError}</p>}
+              {privacyLoading ? (
+                <p className="rounded-2xl bg-elevated/60 p-3 text-sm text-muted">Loading privacy settings…</p>
+              ) : (
+                <>
               <div className="flex items-center gap-4">
                 <span className="min-w-0">
-                  <b className="block text-sm">Private profile</b>
-                  <span className="mt-1 block text-xs leading-5 text-muted">Saved on this device only; profile visibility is not affected yet.</span>
+                  <b className="block text-sm">{privacyPrivate ? "Private profile" : "Public profile"}</b>
+                  <span className="mt-1 block text-xs leading-5 text-muted">
+                    {privacyPrivate
+                      ? "Only followers you approve can see your posts, reels and stories."
+                      : "Any signed-in KSHITIJ user can see your posts, reels and stories."}
+                  </span>
                 </span>
-                <PreferenceSwitch checked={privacyPrivate} label="Private profile preference" onChange={updatePrivacy} />
+                <PreferenceSwitch checked={privacyPrivate} label="Private profile" onChange={() => void updatePrivacy()} disabled={privacySaving} />
               </div>
+              <div className="mt-5 border-t border-line/[0.08] pt-5">
+                <h3 className="text-sm font-extrabold">Blocked accounts</h3>
+                <p className="mt-1 text-xs leading-5 text-muted">Blocked people cannot find your profile, see your content or message you. Blocking also removes both follows; old chats reappear after unblocking, but you will need to follow again to send new messages.</p>
+                <form onSubmit={(event) => void searchUsersToBlock(event)} className="mt-3 flex gap-2">
+                  <label htmlFor="block-account-search" className="sr-only">Search accounts to block</label>
+                  <input
+                    id="block-account-search"
+                    value={blockQuery}
+                    onChange={(event) => {
+                      setBlockQuery(event.target.value);
+                      setSearchedBlockQuery("");
+                      setBlockResults([]);
+                    }}
+                    maxLength={50}
+                    placeholder="Search by name or username"
+                    className="min-h-11 min-w-0 flex-1 rounded-xl border border-line/[0.12] bg-canvas px-3 text-sm outline-none focus:border-primary"
+                  />
+                  <button type="submit" disabled={blockSearchLoading || !blockQuery.trim()} className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-primary px-3 text-xs font-bold text-white disabled:opacity-60">
+                    <Search size={15} />{blockSearchLoading ? "Searching…" : "Search"}
+                  </button>
+                </form>
+                {blockResults.length > 0 && (
+                  <ul className="mt-3 divide-y divide-line/[0.08] rounded-xl border border-line/[0.08]">
+                    {blockResults.map((account) => (
+                      <li key={account.id} className="flex items-center gap-3 p-3">
+                        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-primary/10 text-xs font-bold text-secondary">{account.full_name.charAt(0).toUpperCase()}</span>
+                        <span className="min-w-0 flex-1">
+                          <b className="block truncate text-xs">{account.full_name}</b>
+                          <span className="text-[11px] text-muted">@{account.username}</span>
+                        </span>
+                        <button type="button" onClick={() => void blockUser(account)} disabled={blockingUserId !== null} className="rounded-lg border border-red-400/25 px-3 py-2 text-[11px] font-bold text-red-400 disabled:opacity-60">
+                          {blockingUserId === account.id ? "Please wait…" : "Block"}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {!blockSearchLoading && searchedBlockQuery === blockQuery.trim() && blockQuery.trim() && blockResults.length === 0 && (
+                  <p className="mt-3 text-xs text-muted">No matching accounts found.</p>
+                )}
+                <h4 className="mt-5 text-xs font-bold text-muted">People you’ve blocked</h4>
+                {blockedUsers.length === 0 ? (
+                  <p className="mt-2 text-xs text-muted">You have not blocked anyone.</p>
+                ) : (
+                  <ul className="mt-2 divide-y divide-line/[0.08] rounded-xl border border-line/[0.08]">
+                    {blockedUsers.map((account) => (
+                      <li key={account.id} className="flex items-center gap-3 p-3">
+                        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-primary/10 text-xs font-bold text-secondary">{account.full_name.charAt(0).toUpperCase()}</span>
+                        <span className="min-w-0 flex-1">
+                          <b className="block truncate text-xs">{account.full_name}</b>
+                          <span className="text-[11px] text-muted">@{account.username}</span>
+                        </span>
+                        <button type="button" onClick={() => void unblockUser(account)} disabled={blockingUserId !== null} className="rounded-lg border border-line/[0.12] px-3 py-2 text-[11px] font-bold text-ink disabled:opacity-60">
+                          {blockingUserId === account.id ? "Please wait…" : "Unblock"}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+                </>
+              )}
             </>
           ) : selectedSection === "Notifications" ? (
             <div className="flex items-center gap-4">

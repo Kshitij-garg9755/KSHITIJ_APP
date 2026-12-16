@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Camera, Clapperboard, Grid2X2, Link as LinkIcon, MessageCircle, Pencil, Settings, Users, X } from "lucide-react";
+import { Camera, Clapperboard, Grid2X2, Link as LinkIcon, LockKeyhole, MessageCircle, Pencil, Settings, Users, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { useAuth } from "@/auth/useAuth";
 import { socialApi, type SocialPost, type SocialProfile, type SocialUser } from "@/social/api";
@@ -223,6 +223,14 @@ export function ProfilePage() {
         </div>
       </section>
 
+      {profile.is_private && !profile.can_view_content && !isOwnProfile ? (
+        <section className="mx-auto mt-5 max-w-xl rounded-[24px] border border-line/[0.10] bg-surface px-5 py-10 text-center shadow-[var(--surface-shadow)]">
+          <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-primary/10 text-secondary"><LockKeyhole size={24} /></span>
+          <h2 className="mt-4 text-lg font-extrabold">This account is private</h2>
+          <p className="mt-2 text-sm leading-6 text-muted">Follow this account to see its posts, reels and stories after your request is approved.</p>
+        </section>
+      ) : (
+      <>
       <nav className="mx-auto mt-5 flex max-w-md gap-2 rounded-2xl border border-line/[0.08] bg-surface/75 p-1.5" aria-label="Profile posts">
         <button type="button" aria-pressed={contentTab === "posts"} onClick={() => setContentTab("posts")} className={`flex h-11 flex-1 items-center justify-center gap-2 rounded-xl text-xs font-extrabold uppercase tracking-wider transition ${contentTab === "posts" ? "bg-primary/15 text-secondary shadow-inner shadow-primary/10" : "text-muted hover:bg-canvas/50 hover:text-ink"}`}><Grid2X2 size={16} /> Posts <span className="text-[10px] opacity-70">{posts.filter((post) => post.kind === "post").length}</span></button>
         <button type="button" aria-pressed={contentTab === "reels"} onClick={() => setContentTab("reels")} className={`flex h-11 flex-1 items-center justify-center gap-2 rounded-xl text-xs font-extrabold uppercase tracking-wider transition ${contentTab === "reels" ? "bg-primary/15 text-secondary shadow-inner shadow-primary/10" : "text-muted hover:bg-canvas/50 hover:text-ink"}`}><Clapperboard size={16} /> Reels <span className="text-[10px] opacity-70">{posts.filter((post) => post.kind === "reel").length}</span></button>
@@ -267,6 +275,8 @@ export function ProfilePage() {
           <p className="mt-2 text-sm text-muted">{contentTab === "reels" ? "Reels shared by this user will appear here." : isOwnProfile ? "Your posts will appear here." : "This user has not shared any posts."}</p>
           {isOwnProfile && <Link to="/create" className="mt-5 inline-flex rounded-full bg-primary px-5 py-3 text-sm font-bold text-white">{contentTab === "reels" ? "Create a reel" : "Create a post"}</Link>}
         </div>
+      )}
+      </>
       )}
 
       {editOpen && (

@@ -1,6 +1,6 @@
 # KSHITIJ
 
-KSHITIJ is a self-hosted React/FastAPI application. Username/password authentication and the social MVP use SQLite; uploaded media is stored on the backend host. The current MVP supports profiles, follows, posts/reels, likes/comments, 24-hour stories, follow/post notifications, and direct text messages.
+KSHITIJ is a self-hosted React/FastAPI application. Username/password authentication and the social MVP use SQLite; uploaded media is stored on the backend host. The current MVP supports profiles, public/private visibility, blocking, follows, posts/reels, likes/comments, 24-hour stories, notifications, and direct text messages.
 
 For the optional Render free demo deployment and a public-URL Android debug APK, see [DEPLOY_LIVE.md](DEPLOY_LIVE.md). Free hosting can sleep and lose its local database and uploaded media; it is not intended for real user data.
 
@@ -21,10 +21,10 @@ For the optional Render free demo deployment and a public-URL Android debug APK,
 
 - Authenticated `POST /api/posts` creates text/photo posts or video reels. `GET /api/posts` returns the signed-in feed; use `?kind=reel` for reels.
 - Media uploads are stored under `MEDIA_STORAGE_PATH` (default `backend/data/media`), never served as public static files, and require an authenticated session to retrieve through `GET /api/media/{media_id}`. Accepted images are JPEG, PNG, and WebP, are decoded/re-encoded to strip metadata, and are limited to 15 MB / 25 megapixels. Accepted videos are MP4 or WebM, limited to 100 MB. Video transcoding, malware scanning, and thumbnail generation are not implemented.
-- `POST/DELETE /api/users/{user_id}/follow` persist follows; the follower sees new followed-user posts in their feed, and the followed user receives a notification. Profiles expose follower/following lists, and owners can edit their profile and upload an avatar.
+- `POST/DELETE /api/users/{user_id}/follow` persist follows; public profiles accept follows immediately, while private profiles create requests that the owner must approve. Profiles expose follower/following lists, and owners can edit their profile and upload an avatar.
 - Likes and comments are persisted and generate notifications for the post owner. Sharing uses the browser's native share sheet where supported, otherwise it copies a link.
-- Stories accept image/video media, are visible to the owner and followed users, and stop appearing after 24 hours. Expired records/media are cleaned when the stories endpoint is read.
-- Profiles and posts are public to signed-in users; private accounts, follow requests, bookmarks, mentions, and per-post privacy controls are not implemented.
+- Stories accept image/video media and stop appearing after 24 hours. Public profiles' posts, reels, and stories are visible to signed-in users; private profiles' content is visible only to the owner and approved followers. Profile settings can change privacy, search/block accounts, and unblock them later.
+- Blocking hides both profiles and their content, removes follows, pending follow requests, and notifications between the accounts, and prevents new messages. Prior messages can be seen again after unblocking unless either person separately hid them; following again is required to send new messages.
 - Deactivated and pending-deletion accounts are excluded from signed-in discovery, profiles, feeds, stories, notifications, messaging, and media access.
 - Authenticated `GET /api/messages/users`, `GET /api/messages?with_user_id=<id>`, and `POST /api/messages` provide persistent one-to-one messages. Only users the signed-in account follows appear in the inbox or can be messaged. The browser refreshes the active conversation every three seconds; WebSockets, groups, and read receipts are not implemented.
 - The in-app Notifications page includes follow, like, comment, and message activity, refreshes while open, and shows an unread badge. Android system push notifications require Firebase project configuration.
