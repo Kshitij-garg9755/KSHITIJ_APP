@@ -7,6 +7,7 @@ export type AuthContextValue = {
   error: string | null;
   setAuthenticatedUser: (user: AuthUser) => void;
   logout: () => Promise<void>;
+  completeAccountAction: () => void;
 };
 
 export const AuthContext = createContext<AuthContextValue | null>(null);

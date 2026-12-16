@@ -62,4 +62,14 @@ export const authApi = {
     }),
   currentUser: () => request<{ user: AuthUser }>("/auth/me"),
   logout: () => request<void>("/auth/logout", { method: "POST" }),
+  deactivateAccount: (password: string) =>
+    request<{ deactivated: boolean }>("/me/deactivate", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  requestAccountDeletion: (password: string) =>
+    request<{ deletion_requested_at: number; grace_period_seconds: number }>("/me/delete-request", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
 };

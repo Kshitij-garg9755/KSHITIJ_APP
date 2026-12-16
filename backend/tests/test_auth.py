@@ -167,10 +167,89 @@ class PasswordAuthTests(unittest.TestCase):
         self.client.cookies.set("kshitij_session", original_cookie, path="/api")
         self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
 
+    def test_login_does_not_invalidate_other_active_sessions(self):
+        self.assertEqual(self.register().status_code, 201)
+        other_client = TestClient(self.app)
+        try:
+            self.assertEqual(
+                other_client.post(
+                    "/api/auth/login",
+                    json={"username": "student.example", "password": "correct-horse-battery"},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(self.client.get("/api/auth/me").status_code, 200)
+            self.assertEqual(other_client.get("/api/auth/me").status_code, 200)
+        finally:
+            other_client.close()
+
     def test_session_expires(self):
         self.assertEqual(self.register().status_code, 201)
         with patch("app.main.time.time", return_value=int(time.time()) + 901):
             self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+    def test_deactivation_hides_account_and_login_reactivates_it(self):
+        self.assertEqual(self.register().status_code, 201)
+        incorrect_password = self.client.post("/api/me/deactivate", json={"password": "wrong-password"})
+        self.assertEqual(incorrect_password.status_code, 401)
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 200)
+        response = self.client.post("/api/me/deactivate", json={"password": "correct-horse-battery"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"deactivated": True})
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+        self.assertEqual(self.login().status_code, 200)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            deactivated_at, deletion_requested_at = connection.execute(
+                "SELECT deactivated_at, deletion_requested_at FROM users WHERE email = ?",
+                ("student@gmail.com",),
+            ).fetchone()
+        self.assertIsNone(deactivated_at)
+        self.assertIsNone(deletion_requested_at)
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 200)
+
+    def test_deletion_request_is_cancelled_by_login_during_grace_period(self):
+        self.assertEqual(self.register().status_code, 201)
+        response = self.client.post(
+            "/api/me/delete-request",
+            json={"password": "correct-horse-battery"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["grace_period_seconds"], 30 * 24 * 60 * 60)
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+        self.assertEqual(self.login().status_code, 200)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            deletion_requested_at = connection.execute(
+                "SELECT deletion_requested_at FROM users WHERE email = ?",
+                ("student@gmail.com",),
+            ).fetchone()[0]
+        self.assertIsNone(deletion_requested_at)
+
+    def test_login_after_deletion_grace_period_purges_account(self):
+        self.assertEqual(self.register().status_code, 201)
+        now = int(time.time())
+        self.assertEqual(
+            self.client.post(
+                "/api/me/delete-request",
+                json={"password": "correct-horse-battery"},
+            ).status_code,
+            200,
+        )
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            connection.execute(
+                "UPDATE users SET deletion_requested_at = ? WHERE email = ?",
+                (now - 30 * 24 * 60 * 60, "student@gmail.com"),
+            )
+            connection.commit()
+
+        response = self.login()
+        self.assertEqual(response.status_code, 401)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            user = connection.execute(
+                "SELECT id FROM users WHERE email = ?", ("student@gmail.com",)
+            ).fetchone()
+        self.assertIsNone(user)
 
     def test_production_session_cookie_is_secure(self):
         production_app = create_app(replace(self.settings, environment="production"))

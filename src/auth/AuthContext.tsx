@@ -54,7 +54,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
   };
 
-  const value = { user, loading, error, setAuthenticatedUser, logout };
+  const completeAccountAction = () => {
+    setError(null);
+    setUser(null);
+  };
+
+  const value = { user, loading, error, setAuthenticatedUser, logout, completeAccountAction };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

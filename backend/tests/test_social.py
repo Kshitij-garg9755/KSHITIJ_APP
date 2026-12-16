@@ -1,6 +1,7 @@
 import io
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from dataclasses import replace
@@ -734,6 +735,93 @@ class SocialApiTests(unittest.TestCase):
         ).json()["story"]
         self.assertEqual(self.first.delete(f"/api/stories/{second_story['id']}").json(), {"deleted": True})
         self.assertEqual(self.first.get(second_story["media_url"]).status_code, 404)
+
+    def test_deactivated_account_and_owned_content_are_hidden_until_login(self):
+        owner = self.register(self.first, "owner@gmail.com", "Account Owner")
+        viewer = self.register(self.second, "viewer@gmail.com", "Account Viewer")
+        self.follow_and_accept(self.second, viewer, self.first, owner)
+
+        post = self.first.post(
+            "/api/posts",
+            data={"kind": "post", "caption": "Hidden with the account"},
+            files={"file": self.png_upload()},
+        ).json()["post"]
+        story = self.first.post(
+            "/api/stories",
+            data={"caption": "Hidden story"},
+            files={"file": self.png_upload()},
+        ).json()["story"]
+        self.assertEqual(self.second.get("/api/posts").json()["posts"][0]["id"], post["id"])
+        self.assertEqual(self.second.get("/api/stories").json()["stories"][0]["id"], story["id"])
+
+        response = self.first.post(
+            "/api/me/deactivate",
+            json={"password": "social-test-password-123"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.second.get("/api/users?q=Account Owner").json()["users"], [])
+        self.assertEqual(self.second.get(f"/api/profiles/{owner['username']}").status_code, 404)
+        self.assertEqual(self.second.get("/api/posts").json()["posts"], [])
+        self.assertEqual(self.second.get("/api/stories").json()["stories"], [])
+        self.assertEqual(self.second.get("/api/messages/users").json()["users"], [])
+        self.assertEqual(self.second.get(post["media_url"]).status_code, 404)
+        self.assertEqual(self.second.get(story["media_url"]).status_code, 404)
+
+        login = self.first.post(
+            "/api/auth/login",
+            json={"username": owner["username"], "password": "social-test-password-123"},
+        )
+        self.assertEqual(login.status_code, 200)
+        self.assertEqual(self.second.get("/api/posts").json()["posts"][0]["id"], post["id"])
+        self.assertEqual(self.second.get("/api/stories").json()["stories"][0]["id"], story["id"])
+
+    def test_expired_deletion_purges_owned_content_and_media(self):
+        owner = self.register(self.first, "owner@gmail.com", "Account Owner")
+        viewer = self.register(self.second, "viewer@gmail.com", "Account Viewer")
+        self.follow_and_accept(self.second, viewer, self.first, owner)
+        post = self.first.post(
+            "/api/posts",
+            data={"kind": "post", "caption": "Will be permanently removed"},
+            files={"file": self.png_upload()},
+        ).json()["post"]
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            storage_name = connection.execute(
+                "SELECT storage_name FROM media_assets WHERE id = ?",
+                (post["media_url"].rsplit("/", 1)[-1],),
+            ).fetchone()[0]
+        media_path = Path(self.media_path) / storage_name
+        self.assertTrue(media_path.is_file())
+        self.assertEqual(
+            self.first.post(
+                "/api/me/delete-request",
+                json={"password": "social-test-password-123"},
+            ).status_code,
+            200,
+        )
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            connection.execute(
+                "UPDATE users SET deletion_requested_at = ? WHERE id = ?",
+                (int(time.time()) - 30 * 24 * 60 * 60, owner["id"]),
+            )
+            connection.commit()
+
+        self.assertEqual(
+            self.first.post(
+                "/api/auth/login",
+                json={"username": owner["username"], "password": "social-test-password-123"},
+            ).status_code,
+            401,
+        )
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            self.assertIsNone(
+                connection.execute("SELECT id FROM users WHERE id = ?", (owner["id"],)).fetchone()
+            )
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM posts WHERE author_id = ?", (owner["id"],)).fetchone()[0],
+                0,
+            )
+        self.assertFalse(media_path.exists())
+        self.assertEqual(self.second.get("/api/posts").json()["posts"], [])
 
     def test_story_likes_comments_and_visibility_are_persisted(self):
         owner = self.register(self.first, "owner@gmail.com", "Story Owner")

@@ -38,6 +38,7 @@ FIREBASE_APP_LOCK = threading.Lock()
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_VIDEO_BYTES = 100 * 1024 * 1024
 MAX_MESSAGE_LENGTH = 2000
+ACCOUNT_DELETION_GRACE_SECONDS = 30 * 24 * 60 * 60
 
 MEDIA_TYPES = {
     "image/jpeg": ".jpg",
@@ -147,6 +148,10 @@ class LoginRequest(BaseModel):
         if not value.strip():
             raise ValueError("Enter your password")
         return value
+
+
+class AccountActionRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=128)
 
 
 class MessageCreate(BaseModel):
@@ -324,7 +329,10 @@ def _initialize_database(database_path: str) -> None:
                 role TEXT NOT NULL DEFAULT 'student',
                 created_at INTEGER NOT NULL,
                 username TEXT,
-                password_hash TEXT
+                password_hash TEXT,
+                deactivated_at INTEGER,
+                deletion_requested_at INTEGER,
+                session_version INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS otp_challenges (
                 id TEXT PRIMARY KEY,
@@ -576,6 +584,21 @@ def _initialize_database(database_path: str) -> None:
             connection.execute("ALTER TABLE users ADD COLUMN username TEXT")
         if "password_hash" not in user_columns:
             connection.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
+        if is_postgres:
+            connection.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deactivated_at INTEGER")
+            connection.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_requested_at INTEGER")
+            connection.execute(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0"
+            )
+        else:
+            if "deactivated_at" not in user_columns:
+                connection.execute("ALTER TABLE users ADD COLUMN deactivated_at INTEGER")
+            if "deletion_requested_at" not in user_columns:
+                connection.execute("ALTER TABLE users ADD COLUMN deletion_requested_at INTEGER")
+            if "session_version" not in user_columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0"
+                )
         connection.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower
@@ -710,13 +733,19 @@ def _b64url(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
-def _sign_session(email: str, settings: Settings, now: int | None = None) -> str:
+def _sign_session(
+    email: str,
+    settings: Settings,
+    now: int | None = None,
+    session_version: int = 0,
+) -> str:
     issued_at = int(time.time()) if now is None else now
     header = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
     payload = _b64url(
         json.dumps(
             {
                 "sub": email,
+                "sv": session_version,
                 "iat": issued_at,
                 "exp": issued_at + settings.jwt_ttl_seconds,
                 "iss": "kshitij",
@@ -730,7 +759,7 @@ def _sign_session(email: str, settings: Settings, now: int | None = None) -> str
     return f"{header}.{payload}.{_b64url(signature)}"
 
 
-def _verify_session(token: str, settings: Settings) -> str | None:
+def _verify_session(token: str, settings: Settings) -> dict[str, Any] | None:
     try:
         header_part, payload_part, signature_part = token.split(".")
         signing_input = f"{header_part}.{payload_part}".encode("ascii")
@@ -749,9 +778,11 @@ def _verify_session(token: str, settings: Settings) -> str | None:
             or not isinstance(claims.get("exp"), int)
             or claims["exp"] <= now
             or not isinstance(claims.get("sub"), str)
+            or type(claims.get("sv", 0)) is not int
+            or claims.get("sv", 0) < 0
         ):
             return None
-        return claims["sub"]
+        return claims
     except (ValueError, TypeError, KeyError, json.JSONDecodeError):
         return None
 
@@ -797,9 +828,15 @@ def _profile_data(connection: sqlite3.Connection, profile_user_id: int, viewer_i
     row = connection.execute(
         """
         SELECT u.id, u.username, u.full_name, p.bio, p.website, p.avatar_media_id,
-               (SELECT COUNT(*) FROM posts WHERE author_id = u.id) AS post_count,
-               (SELECT COUNT(*) FROM follows WHERE followed_id = u.id) AS follower_count,
-               (SELECT COUNT(*) FROM follows WHERE follower_id = u.id) AS following_count,
+               (SELECT COUNT(*) FROM posts p JOIN users author ON author.id = p.author_id
+                WHERE p.author_id = u.id
+                  AND author.deactivated_at IS NULL AND author.deletion_requested_at IS NULL) AS post_count,
+               (SELECT COUNT(*) FROM follows f JOIN users follower ON follower.id = f.follower_id
+                WHERE f.followed_id = u.id
+                  AND follower.deactivated_at IS NULL AND follower.deletion_requested_at IS NULL) AS follower_count,
+               (SELECT COUNT(*) FROM follows f JOIN users followed ON followed.id = f.followed_id
+                WHERE f.follower_id = u.id
+                  AND followed.deactivated_at IS NULL AND followed.deletion_requested_at IS NULL) AS following_count,
                EXISTS(
                    SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = u.id
                ) AS is_following,
@@ -810,6 +847,7 @@ def _profile_data(connection: sqlite3.Connection, profile_user_id: int, viewer_i
         FROM users u
         LEFT JOIN profiles p ON p.user_id = u.id
         WHERE u.id = ?
+          AND u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL
         """,
         (viewer_id, viewer_id, profile_user_id),
     ).fetchone()
@@ -842,14 +880,26 @@ def _create_notification(
     post_id: int | None = None,
 ) -> bool:
     if recipient_id != actor_id:
-        connection.execute(
+        result = connection.execute(
             """
             INSERT INTO notifications(recipient_id, actor_id, kind, post_id, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            SELECT ?, ?, ?, ?, ?
+            WHERE EXISTS(
+                SELECT 1 FROM users recipient
+                WHERE recipient.id = ?
+                  AND recipient.deactivated_at IS NULL
+                  AND recipient.deletion_requested_at IS NULL
+            )
+              AND EXISTS(
+                SELECT 1 FROM users actor
+                WHERE actor.id = ?
+                  AND actor.deactivated_at IS NULL
+                  AND actor.deletion_requested_at IS NULL
+            )
             """,
-            (recipient_id, actor_id, kind, post_id, created_at),
+            (recipient_id, actor_id, kind, post_id, created_at, recipient_id, actor_id),
         )
-        return True
+        return result.rowcount > 0
     return False
 
 
@@ -905,10 +955,21 @@ def _send_push_notification(
     try:
         with _database_connection(settings.database_path) as connection:
             tokens = connection.execute(
-                "SELECT token FROM push_tokens WHERE user_id = ?", (recipient_id,)
+                """
+                SELECT pt.token FROM push_tokens pt
+                JOIN users recipient ON recipient.id = pt.user_id
+                WHERE pt.user_id = ?
+                  AND recipient.deactivated_at IS NULL
+                  AND recipient.deletion_requested_at IS NULL
+                """,
+                (recipient_id,),
             ).fetchall()
             actor = connection.execute(
-                "SELECT username, full_name FROM users WHERE id = ?", (actor_id,)
+                """
+                SELECT username, full_name FROM users
+                WHERE id = ? AND deactivated_at IS NULL AND deletion_requested_at IS NULL
+                """,
+                (actor_id,),
             ).fetchone()
             follows_actor = connection.execute(
                 "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
@@ -996,13 +1057,49 @@ def _cleanup_expired_stories(settings: Settings, now: int) -> None:
         path.unlink(missing_ok=True)
 
 
+def _purge_expired_accounts(settings: Settings, now: int) -> None:
+    media_paths: list[Path] = []
+    cutoff = now - ACCOUNT_DELETION_GRACE_SECONDS
+    media_root = _media_root(settings)
+    with _database_connection(settings.database_path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        expired_users = connection.execute(
+            "SELECT id FROM users WHERE deletion_requested_at IS NOT NULL AND deletion_requested_at <= ?",
+            (cutoff,),
+        ).fetchall()
+        for expired_user in expired_users:
+            media_rows = connection.execute(
+                "SELECT storage_name FROM media_assets WHERE owner_id = ?",
+                (expired_user["id"],),
+            ).fetchall()
+            for row in media_rows:
+                storage_name = row["storage_name"]
+                if (
+                    not storage_name
+                    or storage_name in {".", ".."}
+                    or Path(storage_name).name != storage_name
+                    or "/" in storage_name
+                    or "\\" in storage_name
+                ):
+                    connection.rollback()
+                    raise RuntimeError("Account media path is invalid.")
+                media_paths.append(media_root / storage_name)
+            connection.execute("DELETE FROM users WHERE id = ?", (expired_user["id"],))
+        connection.commit()
+    for path in media_paths:
+        path.unlink(missing_ok=True)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     config = settings or Settings.from_env()
     config.validate()
     _initialize_database(config.database_path)
     _media_root(config).mkdir(parents=True, exist_ok=True)
+    _purge_expired_accounts(config, int(time.time()))
     app = FastAPI(title="KSHITIJ API", docs_url=None, redoc_url=None)
     app.state.settings = config
+    app.state.last_account_purge_at = 0.0
+    account_purge_lock = threading.Lock()
 
     app.add_middleware(
         CORSMiddleware,
@@ -1014,6 +1111,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def no_store_auth_responses(request: Request, call_next):
+        monotonic_now = time.monotonic()
+        if monotonic_now - app.state.last_account_purge_at >= 60:
+            with account_purge_lock:
+                monotonic_now = time.monotonic()
+                if monotonic_now - app.state.last_account_purge_at >= 60:
+                    _purge_expired_accounts(config, int(time.time()))
+                    app.state.last_account_purge_at = monotonic_now
         response = await call_next(request)
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
@@ -1024,8 +1128,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def current_user(request: Request) -> dict:
         token = request.cookies.get("kshitij_session")
-        email = _verify_session(token or "", config)
-        if not email:
+        claims = _verify_session(token or "", config)
+        if not claims:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
         with _database_connection(config.database_path) as connection:
             revoked = connection.execute(
@@ -1035,11 +1139,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if revoked:
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
             user = connection.execute(
-                "SELECT id, email, full_name, role, username FROM users WHERE email = ?", (email,)
+                """
+                SELECT id, email, full_name, role, username, deactivated_at,
+                       deletion_requested_at, session_version
+                FROM users WHERE email = ?
+                """,
+                (claims["sub"],),
             ).fetchone()
-        if user is None:
+        if (
+            user is None
+            or user["deactivated_at"] is not None
+            or user["deletion_requested_at"] is not None
+            or user["session_version"] != claims.get("sv", 0)
+        ):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
-        return dict(user)
+        return {
+            key: user[key]
+            for key in ("id", "email", "full_name", "role", "username")
+        }
 
     @app.get("/api/health")
     def health():
@@ -1067,6 +1184,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 FROM users u
                 LEFT JOIN profiles p ON p.user_id = u.id
                 WHERE u.id <> ?
+                  AND u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL
                   AND (? = '' OR u.full_name LIKE ? OR u.username LIKE ?)
                 ORDER BY u.full_name COLLATE NOCASE
                 LIMIT ?
@@ -1092,7 +1210,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_profile(username: str, user: dict = Depends(current_user)):
         with _database_connection(config.database_path) as connection:
             target = connection.execute(
-                "SELECT id FROM users WHERE lower(username) = lower(?)", (username,)
+                """
+                SELECT id FROM users
+                WHERE lower(username) = lower(?)
+                  AND deactivated_at IS NULL AND deletion_requested_at IS NULL
+                """,
+                (username,),
             ).fetchone()
             if target is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
@@ -1186,7 +1309,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def list_followers(username: str, user: dict = Depends(current_user)):
         with _database_connection(config.database_path) as connection:
             target = connection.execute(
-                "SELECT id FROM users WHERE lower(username) = lower(?)", (username,)
+                """
+                SELECT id FROM users
+                WHERE lower(username) = lower(?)
+                  AND deactivated_at IS NULL AND deletion_requested_at IS NULL
+                """,
+                (username,),
             ).fetchone()
             if target is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
@@ -1201,6 +1329,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 JOIN users u ON u.id = f.follower_id
                 LEFT JOIN profiles p ON p.user_id = u.id
                 WHERE f.followed_id = ?
+                  AND u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL
                 ORDER BY f.created_at DESC
                 """,
                 (user["id"], target["id"]),
@@ -1211,7 +1340,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def list_following(username: str, user: dict = Depends(current_user)):
         with _database_connection(config.database_path) as connection:
             target = connection.execute(
-                "SELECT id FROM users WHERE lower(username) = lower(?)", (username,)
+                """
+                SELECT id FROM users
+                WHERE lower(username) = lower(?)
+                  AND deactivated_at IS NULL AND deletion_requested_at IS NULL
+                """,
+                (username,),
             ).fetchone()
             if target is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
@@ -1226,6 +1360,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 JOIN users u ON u.id = f.followed_id
                 LEFT JOIN profiles p ON p.user_id = u.id
                 WHERE f.follower_id = ?
+                  AND u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL
                 ORDER BY f.created_at DESC
                 """,
                 (user["id"], target["id"]),
@@ -1239,7 +1374,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         now = int(time.time())
         with _database_connection(config.database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            target = connection.execute("SELECT id FROM users WHERE id = ?", (target_user_id,)).fetchone()
+            target = connection.execute(
+                """
+                SELECT id FROM users
+                WHERE id = ? AND deactivated_at IS NULL AND deletion_requested_at IS NULL
+                """,
+                (target_user_id,),
+            ).fetchone()
             if target is None:
                 connection.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -1296,6 +1437,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """
                 SELECT notification_id FROM follow_requests
                 WHERE requester_id = ? AND target_id = ? AND status = 'pending'
+                  AND EXISTS(
+                      SELECT 1 FROM users requester
+                      WHERE requester.id = follow_requests.requester_id
+                        AND requester.deactivated_at IS NULL
+                        AND requester.deletion_requested_at IS NULL
+                  )
                 """,
                 (user["id"], target_user_id),
             ).fetchone()
@@ -1316,6 +1463,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """
                 SELECT notification_id FROM follow_requests
                 WHERE requester_id = ? AND target_id = ? AND status = 'pending'
+                  AND EXISTS(
+                      SELECT 1 FROM users requester
+                      WHERE requester.id = follow_requests.requester_id
+                        AND requester.deactivated_at IS NULL
+                        AND requester.deletion_requested_at IS NULL
+                  )
                 """,
                 (requester_id, user["id"]),
             ).fetchone()
@@ -1387,12 +1540,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 JOIN users actor ON actor.id = n.actor_id
                 LEFT JOIN profiles p ON p.user_id = actor.id
                 WHERE n.recipient_id = ?
+                  AND actor.deactivated_at IS NULL
+                  AND actor.deletion_requested_at IS NULL
                 ORDER BY n.id DESC LIMIT ?
                 """,
                 (user["id"], user["id"], limit),
             ).fetchall()
             unread_count = connection.execute(
-                "SELECT COUNT(*) FROM notifications WHERE recipient_id = ? AND read_at IS NULL",
+                """
+                SELECT COUNT(*) FROM notifications n
+                JOIN users actor ON actor.id = n.actor_id
+                WHERE n.recipient_id = ? AND n.read_at IS NULL
+                  AND actor.deactivated_at IS NULL
+                  AND actor.deletion_requested_at IS NULL
+                """,
                 (user["id"],),
             ).fetchone()[0]
         return {
@@ -1458,17 +1619,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 SELECT s.id, s.author_id, s.media_id, s.caption, s.created_at, s.expires_at,
                        u.username AS author_username, u.full_name AS author_name,
                        m.content_type AS media_type, p.avatar_media_id,
-                       (SELECT COUNT(*) FROM story_likes sl WHERE sl.story_id = s.id) AS like_count,
+                       (SELECT COUNT(*) FROM story_likes sl
+                        JOIN users liker ON liker.id = sl.user_id
+                        WHERE sl.story_id = s.id
+                          AND liker.deactivated_at IS NULL
+                          AND liker.deletion_requested_at IS NULL) AS like_count,
                        EXISTS(
                            SELECT 1 FROM story_likes sl
                            WHERE sl.story_id = s.id AND sl.user_id = ?
                        ) AS liked_by_me,
-                       (SELECT COUNT(*) FROM story_comments sc WHERE sc.story_id = s.id) AS comment_count
+                       (SELECT COUNT(*) FROM story_comments sc
+                        JOIN users commenter ON commenter.id = sc.author_id
+                        WHERE sc.story_id = s.id
+                          AND commenter.deactivated_at IS NULL
+                          AND commenter.deletion_requested_at IS NULL) AS comment_count
                 FROM stories s
                 JOIN users u ON u.id = s.author_id
                 JOIN media_assets m ON m.id = s.media_id
                 LEFT JOIN profiles p ON p.user_id = u.id
                 WHERE s.expires_at > ?
+                  AND u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
                   AND (s.author_id = ? OR EXISTS(
                       SELECT 1 FROM follows f
                       WHERE f.follower_id = ? AND f.followed_id = s.author_id
@@ -1575,6 +1746,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 SELECT s.media_id, m.storage_name FROM stories s
                 JOIN media_assets m ON m.id = s.media_id
                 WHERE s.id = ? AND s.author_id = ?
+                  AND EXISTS(
+                      SELECT 1 FROM users owner
+                      WHERE owner.id = s.author_id
+                        AND owner.deactivated_at IS NULL
+                        AND owner.deletion_requested_at IS NULL
+                  )
                 """,
                 (story_id, user["id"]),
             ).fetchone()
@@ -1594,6 +1771,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """
                 SELECT s.author_id FROM stories s
                 WHERE s.id = ? AND s.expires_at > ?
+                  AND EXISTS(
+                      SELECT 1 FROM users owner
+                      WHERE owner.id = s.author_id
+                        AND owner.deactivated_at IS NULL
+                        AND owner.deletion_requested_at IS NULL
+                  )
                   AND (s.author_id = ? OR EXISTS(
                       SELECT 1 FROM follows f
                       WHERE f.follower_id = ? AND f.followed_id = s.author_id
@@ -1614,7 +1797,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (story_id, user["id"], now),
             )
             like_count = connection.execute(
-                "SELECT COUNT(*) FROM story_likes WHERE story_id = ?", (story_id,)
+                """
+                SELECT COUNT(*) FROM story_likes sl JOIN users liker ON liker.id = sl.user_id
+                WHERE sl.story_id = ? AND liker.deactivated_at IS NULL
+                  AND liker.deletion_requested_at IS NULL
+                """,
+                (story_id,),
             ).fetchone()[0]
             connection.commit()
         return {"liked": True, "like_count": like_count}
@@ -1627,6 +1815,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """
                 SELECT s.id FROM stories s
                 WHERE s.id = ? AND s.expires_at > ?
+                  AND EXISTS(
+                      SELECT 1 FROM users owner
+                      WHERE owner.id = s.author_id
+                        AND owner.deactivated_at IS NULL
+                        AND owner.deletion_requested_at IS NULL
+                  )
                   AND (s.author_id = ? OR EXISTS(
                       SELECT 1 FROM follows f
                       WHERE f.follower_id = ? AND f.followed_id = s.author_id
@@ -1640,7 +1834,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "DELETE FROM story_likes WHERE story_id = ? AND user_id = ?", (story_id, user["id"])
             )
             like_count = connection.execute(
-                "SELECT COUNT(*) FROM story_likes WHERE story_id = ?", (story_id,)
+                """
+                SELECT COUNT(*) FROM story_likes sl JOIN users liker ON liker.id = sl.user_id
+                WHERE sl.story_id = ? AND liker.deactivated_at IS NULL
+                  AND liker.deletion_requested_at IS NULL
+                """,
+                (story_id,),
             ).fetchone()[0]
         return {"liked": False, "like_count": like_count}
 
@@ -1656,6 +1855,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """
                 SELECT s.id FROM stories s
                 WHERE s.id = ? AND s.expires_at > ?
+                  AND EXISTS(
+                      SELECT 1 FROM users owner
+                      WHERE owner.id = s.author_id
+                        AND owner.deactivated_at IS NULL
+                        AND owner.deletion_requested_at IS NULL
+                  )
                   AND (s.author_id = ? OR EXISTS(
                       SELECT 1 FROM follows f
                       WHERE f.follower_id = ? AND f.followed_id = s.author_id
@@ -1671,6 +1876,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        u.full_name AS author_name, c.body, c.created_at
                 FROM story_comments c JOIN users u ON u.id = c.author_id
                 WHERE c.story_id = ?
+                  AND u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
                 ORDER BY c.id DESC LIMIT ?
                 """,
                 (story_id, limit),
@@ -1686,6 +1893,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """
                 SELECT s.author_id FROM stories s
                 WHERE s.id = ? AND s.expires_at > ?
+                  AND EXISTS(
+                      SELECT 1 FROM users owner
+                      WHERE owner.id = s.author_id
+                        AND owner.deactivated_at IS NULL
+                        AND owner.deletion_requested_at IS NULL
+                  )
                   AND (s.author_id = ? OR EXISTS(
                       SELECT 1 FROM follows f
                       WHERE f.follower_id = ? AND f.followed_id = s.author_id
@@ -1727,7 +1940,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         if kind is not None and kind not in {"post", "reel"}:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid post type")
-        filters: list[str] = []
+        filters: list[str] = [
+            "u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL"
+        ]
         parameters: list[object] = []
         if author_id is None:
             filters.append(
@@ -1750,8 +1965,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 SELECT p.id, p.author_id, u.username AS author_username,
                        u.full_name AS author_name, p.media_id, ma.content_type AS media_type,
                        pr.avatar_media_id, p.kind, p.caption, p.created_at,
-                       (SELECT COUNT(*) FROM post_likes pl WHERE pl.post_id = p.id) AS like_count,
-                       (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count,
+                       (SELECT COUNT(*) FROM post_likes pl
+                        JOIN users liker ON liker.id = pl.user_id
+                        WHERE pl.post_id = p.id
+                          AND liker.deactivated_at IS NULL
+                          AND liker.deletion_requested_at IS NULL) AS like_count,
+                       (SELECT COUNT(*) FROM comments c
+                        JOIN users commenter ON commenter.id = c.author_id
+                        WHERE c.post_id = p.id
+                          AND commenter.deactivated_at IS NULL
+                          AND commenter.deletion_requested_at IS NULL) AS comment_count,
                        EXISTS(
                            SELECT 1 FROM post_likes pl
                            WHERE pl.post_id = p.id AND pl.user_id = ?
@@ -1908,7 +2131,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with _database_connection(config.database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             post = connection.execute(
-                "SELECT author_id FROM posts WHERE id = ?", (post_id,)
+                """
+                SELECT p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
             ).fetchone()
             if post is None:
                 connection.rollback()
@@ -1928,7 +2156,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     connection, post["author_id"], user["id"], "like", now, post_id
                 )
             like_count = connection.execute(
-                "SELECT COUNT(*) FROM post_likes WHERE post_id = ?", (post_id,)
+                """
+                SELECT COUNT(*) FROM post_likes pl JOIN users liker ON liker.id = pl.user_id
+                WHERE pl.post_id = ? AND liker.deactivated_at IS NULL
+                  AND liker.deletion_requested_at IS NULL
+                """,
+                (post_id,),
             ).fetchone()[0]
             connection.commit()
         if should_notify:
@@ -1938,14 +2171,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/api/posts/{post_id}/likes")
     def unlike_post(post_id: int, user: dict = Depends(current_user)):
         with _database_connection(config.database_path) as connection:
-            post = connection.execute("SELECT id FROM posts WHERE id = ?", (post_id,)).fetchone()
+            post = connection.execute(
+                """
+                SELECT p.id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
+            ).fetchone()
             if post is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
             connection.execute(
                 "DELETE FROM post_likes WHERE post_id = ? AND user_id = ?", (post_id, user["id"])
             )
             like_count = connection.execute(
-                "SELECT COUNT(*) FROM post_likes WHERE post_id = ?", (post_id,)
+                """
+                SELECT COUNT(*) FROM post_likes pl JOIN users liker ON liker.id = pl.user_id
+                WHERE pl.post_id = ? AND liker.deactivated_at IS NULL
+                  AND liker.deletion_requested_at IS NULL
+                """,
+                (post_id,),
             ).fetchone()[0]
         return {"liked": False, "like_count": like_count}
 
@@ -1956,7 +2201,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _user: dict = Depends(current_user),
     ):
         with _database_connection(config.database_path) as connection:
-            post = connection.execute("SELECT id FROM posts WHERE id = ?", (post_id,)).fetchone()
+            post = connection.execute(
+                """
+                SELECT p.id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
+            ).fetchone()
             if post is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
             rows = connection.execute(
@@ -1965,6 +2217,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        u.full_name AS author_name, c.body, c.created_at
                 FROM comments c JOIN users u ON u.id = c.author_id
                 WHERE c.post_id = ?
+                  AND u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
                 ORDER BY c.id DESC LIMIT ?
                 """,
                 (post_id, limit),
@@ -1977,7 +2231,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with _database_connection(config.database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             post = connection.execute(
-                "SELECT author_id FROM posts WHERE id = ?", (post_id,)
+                """
+                SELECT p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
             ).fetchone()
             if post is None:
                 connection.rollback()
@@ -2018,12 +2277,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        EXISTS(
                            SELECT 1 FROM messages dm
                            WHERE dm.media_id = ma.id AND (dm.sender_id = ? OR dm.recipient_id = ?)
+                             AND EXISTS(
+                                 SELECT 1 FROM users sender
+                                 WHERE sender.id = dm.sender_id
+                                   AND sender.deactivated_at IS NULL
+                                   AND sender.deletion_requested_at IS NULL
+                             )
+                             AND EXISTS(
+                                 SELECT 1 FROM users recipient
+                                 WHERE recipient.id = dm.recipient_id
+                                   AND recipient.deactivated_at IS NULL
+                                   AND recipient.deletion_requested_at IS NULL
+                             )
                              AND NOT EXISTS (
                                  SELECT 1 FROM message_hidden_for mh
                                  WHERE mh.message_id = dm.id AND mh.user_id = ?
                              )
                        ) AS can_view_message_attachment
-                FROM media_assets ma WHERE ma.id = ?
+                FROM media_assets ma
+                JOIN users owner ON owner.id = ma.owner_id
+                WHERE ma.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
                 """,
                 (user["id"], user["id"], user["id"], media_id),
             ).fetchone()
@@ -2100,6 +2374,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 LEFT JOIN profiles p ON p.user_id = u.id
                 LEFT JOIN user_presence up ON up.user_id = u.id
                 WHERE f.follower_id = ?
+                  AND u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
                 ORDER BY u.full_name COLLATE NOCASE LIMIT 500
                 """,
                 (online_since, user["id"]),
@@ -2127,7 +2403,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Cannot message yourself")
         with _database_connection(config.database_path) as connection:
             follows_recipient = connection.execute(
-                "SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?",
+                """
+                SELECT 1 FROM follows f JOIN users recipient ON recipient.id = f.followed_id
+                WHERE f.follower_id = ? AND f.followed_id = ?
+                  AND recipient.deactivated_at IS NULL
+                  AND recipient.deletion_requested_at IS NULL
+                """,
                 (user["id"], with_user_id),
             ).fetchone()
             if follows_recipient is None:
@@ -2140,9 +2421,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 SELECT m.id, m.sender_id, m.recipient_id, m.body, m.created_at,
                        ma.id AS attachment_id, ma.content_type AS media_type
                 FROM messages m
+                JOIN users sender ON sender.id = m.sender_id
+                JOIN users recipient ON recipient.id = m.recipient_id
                 LEFT JOIN media_assets ma ON ma.id = m.media_id
                 WHERE ((m.sender_id = ? AND m.recipient_id = ?)
                    OR (m.sender_id = ? AND m.recipient_id = ?))
+                  AND sender.deactivated_at IS NULL AND sender.deletion_requested_at IS NULL
+                  AND recipient.deactivated_at IS NULL AND recipient.deletion_requested_at IS NULL
                   AND NOT EXISTS (
                       SELECT 1 FROM message_hidden_for mh
                       WHERE mh.message_id = m.id AND mh.user_id = ?
@@ -2264,7 +2549,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with _database_connection(config.database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             recipient = connection.execute(
-                "SELECT id FROM users WHERE id = ?", (payload.recipient_id,)
+                """
+                SELECT id FROM users WHERE id = ?
+                  AND deactivated_at IS NULL AND deletion_requested_at IS NULL
+                """,
+                (payload.recipient_id,),
             ).fetchone()
             if recipient is None:
                 connection.rollback()
@@ -2317,7 +2606,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with _database_connection(config.database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             recipient = connection.execute(
-                "SELECT id FROM users WHERE id = ?", (recipient_id,)
+                """
+                SELECT id FROM users WHERE id = ?
+                  AND deactivated_at IS NULL AND deletion_requested_at IS NULL
+                """,
+                (recipient_id,),
             ).fetchone()
             if recipient is None:
                 connection.rollback()
@@ -2346,7 +2639,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
             with _database_connection(config.database_path) as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                if connection.execute("SELECT id FROM users WHERE id = ?", (recipient_id,)).fetchone() is None:
+                if connection.execute(
+                    """
+                    SELECT id FROM users WHERE id = ?
+                      AND deactivated_at IS NULL AND deletion_requested_at IS NULL
+                    """,
+                    (recipient_id,),
+                ).fetchone() is None:
                     connection.rollback()
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
                 follows_recipient = connection.execute(
@@ -2467,6 +2766,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         now = int(time.time())
         client_ip = request.client.host if request.client else "unknown"
         user: sqlite3.Row | None = None
+        _purge_expired_accounts(config, now)
         with _database_connection(config.database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             allowed = _allow_rate(
@@ -2497,10 +2797,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             password_matches = False
         if not password_matches or user is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
-        auth_user = {key: user[key] for key in ("id", "username", "email", "full_name", "role")}
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            restored = connection.execute(
+                """
+                UPDATE users
+                SET deactivated_at = NULL, deletion_requested_at = NULL
+                WHERE id = ?
+                  AND (deletion_requested_at IS NULL OR deletion_requested_at > ?)
+                """,
+                (user["id"], now - ACCOUNT_DELETION_GRACE_SECONDS),
+            ).rowcount == 1
+            refreshed_user = connection.execute(
+                """
+                SELECT id, username, email, full_name, role, session_version
+                FROM users WHERE id = ? AND deactivated_at IS NULL
+                  AND deletion_requested_at IS NULL
+                """,
+                (user["id"],),
+            ).fetchone()
+            connection.commit()
+        if not restored or refreshed_user is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
+        auth_user = {key: refreshed_user[key] for key in ("id", "username", "email", "full_name", "role")}
         response.set_cookie(
             key="kshitij_session",
-            value=_sign_session(user["email"], config, now),
+            value=_sign_session(user["email"], config, now, refreshed_user["session_version"]),
             max_age=config.jwt_ttl_seconds,
             httponly=True,
             secure=config.environment == "production",
@@ -2508,6 +2830,85 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             path="/api",
         )
         return {"user": auth_user}
+
+    def account_action(
+        payload: AccountActionRequest,
+        response: Response,
+        user: dict,
+        *,
+        delete_requested: bool,
+    ) -> dict[str, int | bool]:
+        with _database_connection(config.database_path) as connection:
+            stored = connection.execute(
+                "SELECT password_hash FROM users WHERE id = ?", (user["id"],)
+            ).fetchone()
+        password_hash = stored["password_hash"] if stored and stored["password_hash"] else DUMMY_PASSWORD_HASH
+        try:
+            password_matches = bool(stored and stored["password_hash"]) and PASSWORD_HASHER.verify(
+                password_hash, payload.password
+            )
+        except (InvalidHashError, VerificationError, VerifyMismatchError):
+            password_matches = False
+        if not password_matches:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect password")
+
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if delete_requested:
+                updated = connection.execute(
+                    """
+                    UPDATE users
+                    SET deactivated_at = NULL, deletion_requested_at = ?,
+                        session_version = session_version + 1
+                    WHERE id = ? AND deactivated_at IS NULL
+                      AND deletion_requested_at IS NULL
+                    """,
+                    (now, user["id"]),
+                ).rowcount
+            else:
+                updated = connection.execute(
+                    """
+                    UPDATE users
+                    SET deactivated_at = ?, deletion_requested_at = NULL,
+                        session_version = session_version + 1
+                    WHERE id = ? AND deactivated_at IS NULL
+                      AND deletion_requested_at IS NULL
+                    """,
+                    (now, user["id"]),
+                ).rowcount
+            if updated != 1:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+            connection.execute("DELETE FROM user_presence WHERE user_id = ?", (user["id"],))
+            connection.commit()
+
+        response.delete_cookie(
+            key="kshitij_session",
+            httponly=True,
+            secure=config.environment == "production",
+            samesite="strict",
+            path="/api",
+        )
+        if delete_requested:
+            return {"deletion_requested_at": now, "grace_period_seconds": ACCOUNT_DELETION_GRACE_SECONDS}
+        return {"deactivated": True}
+
+    @app.post("/api/me/deactivate")
+    def deactivate_account(
+        payload: AccountActionRequest,
+        response: Response,
+        user: dict = Depends(current_user),
+    ):
+        return account_action(payload, response, user, delete_requested=False)
+
+    @app.post("/api/me/delete-request")
+    def request_account_deletion(
+        payload: AccountActionRequest,
+        response: Response,
+        user: dict = Depends(current_user),
+    ):
+        return account_action(payload, response, user, delete_requested=True)
 
     @app.get("/api/auth/me")
     def get_current_user(user: dict = Depends(current_user)):

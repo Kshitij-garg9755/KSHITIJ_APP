@@ -12,9 +12,12 @@ import {
   LockKeyhole,
   LogOut,
   Palette,
+  PauseCircle,
   Shield,
+  Trash2,
   UserRound,
 } from "lucide-react";
+import { authApi } from "@/auth/api";
 
 const sections = [
   { icon: UserRound, label: "Account", detail: "Profile and personal information" },
@@ -47,7 +50,7 @@ function PreferenceSwitch({ checked, label, onChange }: { checked: boolean; labe
 
 export function SettingsPage() {
   const navigate = useNavigate();
-  const { logout, user } = useAuth();
+  const { logout, user, completeAccountAction } = useAuth();
   const { mode, setMode } = useThemeStore();
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState("");
@@ -55,6 +58,10 @@ export function SettingsPage() {
   const [selectedSection, setSelectedSection] = useState<string | null>(null);
   const [privacyPrivate, setPrivacyPrivate] = useState(() => localStorage.getItem("kshitij-settings-private-profile") === "true");
   const [notificationsEnabled, setNotificationsEnabled] = useState(() => localStorage.getItem("kshitij-settings-notifications") !== "false");
+  const [accountAction, setAccountAction] = useState<"deactivate" | "delete" | null>(null);
+  const [accountPassword, setAccountPassword] = useState("");
+  const [accountActionError, setAccountActionError] = useState("");
+  const [accountActionPending, setAccountActionPending] = useState(false);
 
   const updatePrivacy = () => {
     const next = !privacyPrivate;
@@ -83,6 +90,27 @@ export function SettingsPage() {
     } catch {
       setLogoutError("Could not sign out. Please try again.");
       setLoggingOut(false);
+    }
+  };
+
+  const handleAccountAction = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!accountAction) return;
+    setAccountActionError("");
+    setAccountActionPending(true);
+    try {
+      if (accountAction === "delete") {
+        await authApi.requestAccountDeletion(accountPassword);
+      } else {
+        await authApi.deactivateAccount(accountPassword);
+      }
+      completeAccountAction();
+      navigate("/welcome", { replace: true });
+    } catch (requestError) {
+      setAccountActionError(
+        requestError instanceof Error ? requestError.message : "Could not update your account. Please try again.",
+      );
+      setAccountActionPending(false);
     }
   };
 
@@ -145,6 +173,7 @@ export function SettingsPage() {
             </button>
           </div>
           {selectedSection === "Account" ? (
+            <>
             <div className="flex items-center gap-3 rounded-2xl bg-elevated/60 p-3">
               <span className="grid h-10 w-10 place-items-center rounded-full bg-primary/15 text-sm font-extrabold text-secondary">
                 {user?.full_name.trim().charAt(0).toUpperCase() || "U"}
@@ -157,6 +186,87 @@ export function SettingsPage() {
                 View profile
               </Link>
             </div>
+            <div className="mt-5 border-t border-line/[0.08] pt-4">
+              <h3 className="text-sm font-extrabold">Account status</h3>
+              <p className="mt-1 text-xs leading-5 text-muted">
+                Deactivate to hide your account until you log in again, or request deletion to hide it immediately and permanently delete it after 30 days.
+              </p>
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountAction("deactivate");
+                    setAccountActionError("");
+                  }}
+                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-line/[0.12] px-3 text-xs font-bold text-ink transition hover:bg-elevated"
+                >
+                  <PauseCircle size={16} /> Deactivate account
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountAction("delete");
+                    setAccountActionError("");
+                  }}
+                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-red-400/25 px-3 text-xs font-bold text-red-400 transition hover:bg-red-400/10"
+                >
+                  <Trash2 size={16} /> Request account deletion
+                </button>
+              </div>
+              {accountAction && (
+                <form onSubmit={handleAccountAction} className="mt-4 rounded-2xl bg-elevated/60 p-4">
+                  <p className="text-sm font-bold">
+                    {accountAction === "delete" ? "Request permanent deletion?" : "Deactivate your account?"}
+                  </p>
+                  <p className="mt-1 text-xs leading-5 text-muted">
+                    {accountAction === "delete"
+                      ? "Your account and content will be hidden now. Log in within 30 days to cancel deletion; after that, your account and content are permanently removed."
+                      : "Your profile and content will be hidden until you log in again."}
+                  </p>
+                  <label htmlFor="account-action-password" className="mt-3 block text-xs font-bold">
+                    Confirm with your password
+                  </label>
+                  <input
+                    id="account-action-password"
+                    type="password"
+                    autoComplete="current-password"
+                    required
+                    value={accountPassword}
+                    onChange={(event) => setAccountPassword(event.target.value)}
+                    className="mt-1 min-h-11 w-full rounded-xl border border-line/[0.12] bg-surface px-3 text-sm text-ink outline-none focus:border-primary"
+                  />
+                  {accountActionError && <p role="alert" className="mt-2 text-xs text-red-400">{accountActionError}</p>}
+                  <div className="mt-3 flex gap-2">
+                    <button
+                      type="submit"
+                      disabled={accountActionPending || !accountPassword}
+                      className={`min-h-10 rounded-xl px-4 text-xs font-bold text-white disabled:opacity-60 ${
+                        accountAction === "delete" ? "bg-red-500" : "bg-primary"
+                      }`}
+                    >
+                      {accountActionPending
+                        ? "Please wait..."
+                        : accountAction === "delete"
+                          ? "Confirm deletion request"
+                          : "Confirm deactivation"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={accountActionPending}
+                      onClick={() => {
+                        setAccountAction(null);
+                        setAccountPassword("");
+                        setAccountActionError("");
+                      }}
+                      className="min-h-10 rounded-xl px-4 text-xs font-bold text-muted hover:bg-surface"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+            </>
           ) : selectedSection === "Privacy" ? (
             <>
               <div className="flex items-center gap-4">
