@@ -13,9 +13,9 @@ services:
         generateValue: true
       - key: AUTH_HASH_SECRET
         generateValue: true
-      - key: AUTH_DATABASE_PATH
-        value: /tmp/kshitij-auth.sqlite3
+      - key: DATABASE_URL
+        sync: false
       - key: MEDIA_STORAGE_PATH
         value: /tmp/kshitij-media
       - key: JWT_TTL_SECONDS
-        value: "900"
+        value: "3600"

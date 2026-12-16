@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import psycopg
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
@@ -24,6 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from PIL import Image, ImageOps, UnidentifiedImageError
 from dotenv import load_dotenv
+from psycopg.rows import dict_row
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BACKEND_DIR / ".env")
@@ -60,8 +62,14 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        database_path = os.getenv("AUTH_DATABASE_PATH", "data/kshitij-auth.sqlite3")
-        if not Path(database_path).is_absolute():
+        database_url = os.getenv("DATABASE_URL", "").strip()
+        if database_url and not database_url.startswith(("postgres://", "postgresql://")):
+            raise RuntimeError("DATABASE_URL must be a PostgreSQL connection string")
+        database_path = database_url or os.getenv("AUTH_DATABASE_PATH", "data/kshitij-auth.sqlite3")
+        environment = os.getenv("APP_ENV", "development").strip().lower()
+        if environment == "production" and not database_url:
+            raise RuntimeError("DATABASE_URL is required in production for persistent account storage")
+        if not database_url and not Path(database_path).is_absolute():
             database_path = str(BACKEND_DIR / database_path)
         media_storage_path = os.getenv("MEDIA_STORAGE_PATH", "data/media").strip()
         if not Path(media_storage_path).is_absolute():
@@ -71,7 +79,7 @@ class Settings:
             cors_origins = os.getenv("RENDER_EXTERNAL_URL", "http://localhost:5173")
 
         return cls(
-            environment=os.getenv("APP_ENV", "development").strip().lower(),
+            environment=environment,
             jwt_secret=os.getenv("JWT_SECRET", ""),
             auth_hash_secret=os.getenv("AUTH_HASH_SECRET", os.getenv("OTP_HASH_SECRET", "")),
             database_path=database_path,
@@ -213,7 +221,77 @@ class CommentCreate(BaseModel):
         return normalized
 
 
-def _connect(database_path: str) -> sqlite3.Connection:
+class _PostgresConnection:
+    def __init__(self, database_url: str):
+        self._connection = psycopg.connect(
+            database_url,
+            autocommit=True,
+            connect_timeout=10,
+            row_factory=dict_row,
+        )
+
+    def execute(self, statement: str, parameters: tuple = ()):
+        if statement.strip().upper() == "BEGIN IMMEDIATE":
+            self._connection.execute("BEGIN")
+            return self._connection.execute("SELECT pg_advisory_xact_lock(741239865)")
+        try:
+            return self._connection.execute(_postgres_statement(statement), parameters)
+        except psycopg.IntegrityError as error:
+            raise sqlite3.IntegrityError(str(error)) from error
+        except psycopg.Error as error:
+            raise sqlite3.Error(str(error)) from error
+
+    def executescript(self, script: str) -> None:
+        for statement in script.split(";"):
+            if statement.strip():
+                self.execute(statement)
+
+    def commit(self) -> None:
+        self._connection.commit()
+
+    def rollback(self) -> None:
+        self._connection.rollback()
+
+    def close(self) -> None:
+        self._connection.close()
+
+
+def _postgres_statement(statement: str) -> str:
+    query = statement.strip().rstrip(";")
+    if re.match(r"INSERT\s+OR\s+IGNORE\s+INTO\b", query, flags=re.IGNORECASE):
+        query = re.sub(
+            r"INSERT\s+OR\s+IGNORE\s+INTO\b",
+            "INSERT INTO",
+            query,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        query += " ON CONFLICT DO NOTHING"
+    elif re.match(r"INSERT\s+OR\s+REPLACE\s+INTO\s+revoked_sessions\b", query, flags=re.IGNORECASE):
+        query = re.sub(
+            r"INSERT\s+OR\s+REPLACE\s+INTO\s+revoked_sessions",
+            "INSERT INTO revoked_sessions",
+            query,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        query += (
+            " ON CONFLICT (session_hash) DO UPDATE "
+            "SET expires_at = EXCLUDED.expires_at"
+        )
+    query = re.sub(
+        r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b",
+        "SERIAL PRIMARY KEY",
+        query,
+        flags=re.IGNORECASE,
+    )
+    return query.replace("?", "%s")
+
+
+def _connect(database_path: str):
+    if database_path.startswith(("postgres://", "postgresql://")):
+        database_url = database_path.replace("postgres://", "postgresql://", 1)
+        return _PostgresConnection(database_url)
     connection = sqlite3.connect(database_path, timeout=10, isolation_level=None)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
@@ -231,9 +309,12 @@ def _database_connection(database_path: str):
 
 
 def _initialize_database(database_path: str) -> None:
-    Path(database_path).parent.mkdir(parents=True, exist_ok=True)
+    is_postgres = database_path.startswith(("postgres://", "postgresql://"))
+    if not is_postgres:
+        Path(database_path).parent.mkdir(parents=True, exist_ok=True)
     with _database_connection(database_path) as connection:
-        connection.execute("PRAGMA journal_mode = WAL")
+        if not is_postgres:
+            connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -398,9 +479,11 @@ def _initialize_database(database_path: str) -> None:
                 ON story_comments(story_id, id DESC);
             """
         )
-        notification_schema = connection.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notifications'"
-        ).fetchone()
+        notification_schema = None
+        if not is_postgres:
+            notification_schema = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notifications'"
+            ).fetchone()
         if notification_schema is not None and "'message'" not in notification_schema["sql"]:
             connection.execute("ALTER TABLE notifications RENAME TO notifications_legacy")
             connection.execute(
@@ -448,9 +531,12 @@ def _initialize_database(database_path: str) -> None:
                 ON follow_requests(target_id, status, id DESC);
             """
         )
-        message_columns = {
-            row["name"] for row in connection.execute("PRAGMA table_info(messages)").fetchall()
-        }
+        if not is_postgres:
+            message_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(messages)").fetchall()
+            }
+        else:
+            message_columns = {"media_id"}
         if "media_id" not in message_columns:
             connection.execute("ALTER TABLE messages RENAME TO messages_legacy")
             connection.execute(
@@ -480,9 +566,12 @@ def _initialize_database(database_path: str) -> None:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_recipient_id ON messages(recipient_id, sender_id, id DESC)"
         )
-        user_columns = {
-            row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()
-        }
+        if not is_postgres:
+            user_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()
+            }
+        else:
+            user_columns = {"username", "password_hash"}
         if "username" not in user_columns:
             connection.execute("ALTER TABLE users ADD COLUMN username TEXT")
         if "password_hash" not in user_columns:
@@ -1180,6 +1269,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """
                 INSERT INTO notifications(recipient_id, actor_id, kind, created_at)
                 VALUES (?, ?, 'follow', ?)
+                RETURNING id
                 """,
                 (target_user_id, user["id"], now),
             )
@@ -1188,7 +1278,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 INSERT INTO follow_requests(requester_id, target_id, notification_id, created_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                (user["id"], target_user_id, notification.lastrowid, now),
+                (user["id"], target_user_id, notification.fetchone()["id"], now),
             )
             connection.commit()
         _send_push_notification(config, target_user_id, user["id"], "follow")
@@ -1441,9 +1531,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     """
                     INSERT INTO stories(author_id, media_id, caption, created_at, expires_at)
                     VALUES (?, ?, ?, ?, ?)
+                    RETURNING id
                     """,
                     (user["id"], stored_media[0], caption.strip(), now, now + 86400),
                 )
+                story_id = cursor.fetchone()["id"]
                 profile = connection.execute(
                     "SELECT avatar_media_id FROM profiles WHERE user_id = ?", (user["id"],)
                 ).fetchone()
@@ -1451,7 +1543,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 committed = True
             return {
                 "story": {
-                    "id": cursor.lastrowid,
+                    "id": story_id,
                     "author_id": user["id"],
                     "author_username": user["username"],
                     "author_name": user["full_name"],
@@ -1610,11 +1702,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 connection.commit()
                 raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Comment rate limit reached")
             cursor = connection.execute(
-                "INSERT INTO story_comments(story_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO story_comments(story_id, author_id, body, created_at) VALUES (?, ?, ?, ?) RETURNING id",
                 (story_id, user["id"], payload.body, now),
             )
             comment = {
-                "id": cursor.lastrowid,
+                "id": cursor.fetchone()["id"],
                 "story_id": story_id,
                 "author_id": user["id"],
                 "author_username": user["username"],
@@ -1738,10 +1830,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         (stored_media[0], user["id"], stored_media[1], content_type, stored_media[2], now),
                     )
                 cursor = connection.execute(
-                    "INSERT INTO posts(author_id, media_id, kind, caption, created_at) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO posts(author_id, media_id, kind, caption, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
                     (user["id"], media_id, kind, caption, now),
                 )
-                post_id = cursor.lastrowid
+                post_id = cursor.fetchone()["id"]
                 profile = connection.execute(
                     "SELECT avatar_media_id FROM profiles WHERE user_id = ?", (user["id"],)
                 ).fetchone()
@@ -1896,14 +1988,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 connection.commit()
                 raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Comment rate limit reached")
             cursor = connection.execute(
-                "INSERT INTO comments(post_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO comments(post_id, author_id, body, created_at) VALUES (?, ?, ?, ?) RETURNING id",
                 (post_id, user["id"], payload.body, now),
             )
             should_notify = _create_notification(
                 connection, post["author_id"], user["id"], "comment", now, post_id
             )
             comment = {
-                "id": cursor.lastrowid,
+                "id": cursor.fetchone()["id"],
                 "post_id": post_id,
                 "author_id": user["id"],
                 "author_username": user["username"],
@@ -2193,11 +2285,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 connection.commit()
                 raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Message rate limit reached")
             cursor = connection.execute(
-                "INSERT INTO messages(sender_id, recipient_id, body, created_at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO messages(sender_id, recipient_id, body, created_at) VALUES (?, ?, ?, ?) RETURNING id",
                 (user["id"], payload.recipient_id, payload.body, now),
             )
             message = {
-                "id": cursor.lastrowid,
+                "id": cursor.fetchone()["id"],
                 "sender_id": user["id"],
                 "recipient_id": payload.recipient_id,
                 "body": payload.body,
@@ -2278,16 +2370,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     """
                     INSERT INTO messages(sender_id, recipient_id, body, media_id, created_at)
                     VALUES (?, ?, ?, ?, ?)
+                    RETURNING id
                     """,
                     (user["id"], recipient_id, body, stored_media[0], now),
                 )
+                message_id = cursor.fetchone()["id"]
                 _create_notification(connection, recipient_id, user["id"], "message", now)
                 connection.commit()
                 committed = True
             _send_push_notification(config, recipient_id, user["id"], "message")
             return {
                 "message": {
-                    "id": cursor.lastrowid,
+                    "id": message_id,
                     "sender_id": user["id"],
                     "recipient_id": recipient_id,
                     "body": body,
@@ -2333,12 +2427,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     """
                     INSERT INTO users(email, full_name, role, created_at, username, password_hash)
                     VALUES (?, ?, 'student', ?, ?, ?)
+                    RETURNING id
                     """,
                     (email, payload.full_name, now, username, password_hash),
                 )
+                user_id = cursor.fetchone()["id"]
                 connection.execute(
                     "INSERT INTO profiles(user_id, updated_at) VALUES (?, ?)",
-                    (cursor.lastrowid, now),
+                    (user_id, now),
                 )
             except sqlite3.IntegrityError:
                 connection.rollback()
@@ -2349,7 +2445,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             connection.commit()
 
         user = {
-            "id": cursor.lastrowid,
+            "id": user_id,
             "username": username,
             "email": email,
             "full_name": payload.full_name,

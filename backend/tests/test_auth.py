@@ -17,7 +17,7 @@ os.environ.setdefault("AUTH_HASH_SECRET", AUTH_SECRET)
 from argon2 import extract_parameters
 from fastapi.testclient import TestClient
 
-from app.main import PASSWORD_HASHER, Settings, create_app
+from app.main import PASSWORD_HASHER, Settings, _postgres_statement, create_app
 
 
 class PasswordAuthTests(unittest.TestCase):
@@ -50,6 +50,32 @@ class PasswordAuthTests(unittest.TestCase):
             "/api/auth/login",
             json={"username": username, "password": password},
         )
+
+    def test_postgres_sql_translation_handles_sqlite_dialect_features(self):
+        self.assertIn(
+            "id SERIAL PRIMARY KEY",
+            _postgres_statement("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT)"),
+        )
+        self.assertEqual(
+            _postgres_statement("INSERT OR IGNORE INTO follows VALUES (?, ?)"),
+            "INSERT INTO follows VALUES (%s, %s) ON CONFLICT DO NOTHING",
+        )
+        self.assertIn(
+            "ON CONFLICT (session_hash) DO UPDATE SET expires_at = EXCLUDED.expires_at",
+            _postgres_statement(
+                "INSERT OR REPLACE INTO revoked_sessions(session_hash, expires_at) VALUES (?, ?)"
+            ),
+        )
+
+    def test_production_environment_requires_persistent_database_url(self):
+        with patch.dict(os.environ, {"APP_ENV": "production", "DATABASE_URL": ""}):
+            with self.assertRaisesRegex(RuntimeError, "DATABASE_URL is required in production"):
+                Settings.from_env()
+
+    def test_database_url_rejects_non_postgresql_schemes(self):
+        with patch.dict(os.environ, {"APP_ENV": "development", "DATABASE_URL": "sqlite:///local.db"}):
+            with self.assertRaisesRegex(RuntimeError, "DATABASE_URL must be a PostgreSQL connection string"):
+                Settings.from_env()
 
     def test_registration_assigns_username_hashes_password_and_sets_secure_session(self):
         response = self.register()

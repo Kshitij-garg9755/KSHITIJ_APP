@@ -17,7 +17,7 @@ COPY --from=frontend-build /workspace/dist /app/dist
 ENV APP_ENV=production \
     AUTH_DATABASE_PATH=/tmp/kshitij-auth.sqlite3 \
     MEDIA_STORAGE_PATH=/tmp/kshitij-media \
-    JWT_TTL_SECONDS=900
+    JWT_TTL_SECONDS=3600
 
 EXPOSE 10000
 CMD ["sh", "-c", "uvicorn backend.app.main:app --host 0.0.0.0 --port ${PORT:-10000}"]

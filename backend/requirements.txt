@@ -5,4 +5,5 @@ python-dotenv==1.0.1
 python-multipart==0.0.34
 Pillow==12.3.0
 argon2-cffi==25.1.0
+psycopg[binary]==3.2.6
 firebase-admin>=6.8,<8
