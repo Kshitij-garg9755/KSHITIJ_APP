@@ -828,7 +828,7 @@ def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 256 * 1
             yield chunk
 
 
-def _iter_s3_body(body, chunk_size: int = 256 * 1024):
+def _iter_s3_body(body, chunk_size: int = 512 * 1024):
     try:
         for chunk in body.iter_chunks(chunk_size=chunk_size):
             if chunk:
@@ -2993,7 +2993,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         range_header = request.headers.get("range")
         base_headers = {
-            "Cache-Control": "private, no-store",
+            "Cache-Control": "private, max-age=86400",
             "Accept-Ranges": "bytes",
         }
 

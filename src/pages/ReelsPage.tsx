@@ -310,7 +310,7 @@ export function ReelsPage() {
                 muted={muted || index !== itemIndex}
                 loop
                 playsInline
-                preload={itemIndex === index ? "auto" : itemIndex === index + 1 ? "metadata" : "none"}
+                preload={itemIndex === index || itemIndex === index + 1 ? "auto" : "none"}
                 onPlay={(event) => {
                   const currentVideo = event.currentTarget;
                   if (reel.id !== reels[index]?.id) setIndex(itemIndex);
