@@ -279,6 +279,10 @@ class CommentCreate(BaseModel):
         return normalized
 
 
+class PostCaptionUpdate(BaseModel):
+    caption: str = Field(default="", max_length=2200)
+
+
 class _PostgresConnection:
     def __init__(self, database_url: str):
         self._connection = psycopg.connect(
@@ -2467,6 +2471,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         author_id: int | None = Query(default=None, gt=0),
         post_id: int | None = Query(default=None, gt=0),
         before_id: int | None = Query(default=None, gt=0),
+        q: str | None = Query(default=None, max_length=100),
+        following_only: bool = Query(default=False),
         limit: int = Query(default=30, ge=1, le=50),
         user: dict = Depends(current_user),
     ):
@@ -2490,6 +2496,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if kind is not None:
             filters.append("p.kind = ?")
             parameters.append(kind)
+        if following_only:
+            filters.append(
+                "(p.author_id = ? OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = p.author_id))"
+            )
+            parameters.extend([user["id"], user["id"]])
+        search_term = (q or "").strip()
+        if search_term:
+            filters.append("LOWER(p.caption) LIKE LOWER(?)")
+            parameters.append(f"%{search_term}%")
         parameters.append(limit + 1)
         with _database_connection(config.database_path) as connection:
             rows = connection.execute(
@@ -2691,6 +2706,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 _delete_stored_media(config, stored_media[1])
             if file is not None:
                 await file.close()
+
+    @app.patch("/api/posts/{post_id}")
+    def update_post_caption(post_id: int, payload: PostCaptionUpdate, user: dict = Depends(current_user)):
+        caption = payload.caption.strip()
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = connection.execute(
+                "UPDATE posts SET caption = ? WHERE id = ? AND author_id = ?",
+                (caption, post_id, user["id"]),
+            ).rowcount
+            if not updated:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            connection.commit()
+        return {"id": post_id, "caption": caption}
 
     @app.delete("/api/posts/{post_id}")
     def delete_post(post_id: int, user: dict = Depends(current_user)):

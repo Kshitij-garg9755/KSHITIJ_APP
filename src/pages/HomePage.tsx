@@ -4,7 +4,7 @@ import { Bell, ChevronLeft, ChevronRight, Heart, MessageCircle, Plus, PlusSquare
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { useAuth } from "@/auth/useAuth";
 import { Logo } from "@/components/ui/Logo";
-import { socialApi, type SocialPost, type SocialUser, type Story, type StoryComment } from "@/social/api";
+import { socialApi, type MessageUser, type SocialPost, type SocialUser, type Story, type StoryComment } from "@/social/api";
 import { PostCard } from "@/social/PostCard";
 import { formatRelativeTime } from "@/social/formatRelativeTime";
 
@@ -25,14 +25,27 @@ export function HomePage() {
   const [storyBusy, setStoryBusy] = useState(false);
   const [activeStory, setActiveStory] = useState<Story | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [feedMode, setFeedMode] = useState<"all" | "following">("all");
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [sharePost, setSharePost] = useState<SocialPost | null>(null);
+  const [shareUsers, setShareUsers] = useState<MessageUser[]>([]);
+  const [shareRecipientId, setShareRecipientId] = useState<number | null>(null);
+  const [shareLoading, setShareLoading] = useState(false);
+  const [shareSending, setShareSending] = useState(false);
+  const [shareError, setShareError] = useState("");
+  const [shareFeedback, setShareFeedback] = useState("");
 
   useEffect(() => {
     let active = true;
     setLoading(true);
     setError("");
-    socialApi.listPosts()
-      .then(({ posts: loadedPosts }) => {
-        if (active) setPosts(loadedPosts);
+    socialApi.listPosts(undefined, undefined, undefined, undefined, 15, { followingOnly: feedMode === "following" })
+      .then(({ posts: loadedPosts, has_more }) => {
+        if (active) {
+          setPosts(loadedPosts);
+          setHasMore(Boolean(has_more));
+        }
       })
       .catch((requestError: unknown) => {
         if (active) setError(requestError instanceof Error ? requestError.message : "Could not load your feed.");
@@ -63,7 +76,7 @@ export function HomePage() {
     return () => {
       active = false;
     };
-  }, [refreshKey]);
+  }, [feedMode, refreshKey]);
 
   useEffect(() => {
     const requestedId = Number(searchParams.get("post"));
@@ -109,6 +122,64 @@ export function HomePage() {
       setRefreshKey((key) => key + 1);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not update follow status.");
+    }
+  }
+
+  async function loadMorePosts() {
+    if (!hasMore || loadingMore || posts.length === 0) return;
+    const lastId = posts[posts.length - 1]?.id;
+    if (!lastId) return;
+    setLoadingMore(true);
+    try {
+      const { posts: morePosts, has_more } = await socialApi.listPosts(undefined, undefined, undefined, lastId, 15, {
+        followingOnly: feedMode === "following",
+      });
+      setPosts((current) => {
+        const existing = new Set(current.map((item) => item.id));
+        return [...current, ...morePosts.filter((item) => !existing.has(item.id))];
+      });
+      setHasMore(Boolean(has_more));
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not load more posts.");
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  async function openPostShare(post: SocialPost) {
+    setSharePost(post);
+    setShareUsers([]);
+    setShareRecipientId(null);
+    setShareLoading(true);
+    setShareError("");
+    setShareFeedback("");
+    try {
+      const { users } = await socialApi.listMessageUsers();
+      setShareUsers(users);
+      setShareRecipientId(users[0]?.id ?? null);
+    } catch (requestError) {
+      setShareError(requestError instanceof Error ? requestError.message : "Could not load message recipients.");
+    } finally {
+      setShareLoading(false);
+    }
+  }
+
+  async function sendPostToMessage() {
+    if (!sharePost || shareRecipientId === null || shareSending) return;
+    setShareSending(true);
+    setShareError("");
+    try {
+      const targetUrl =
+        sharePost.kind === "reel"
+          ? `${window.location.origin}/reels?userId=${sharePost.author_id}&post=${sharePost.id}`
+          : `${window.location.origin}/?post=${sharePost.id}`;
+      await socialApi.sendMessage(shareRecipientId, `Check out this ${sharePost.kind}: ${targetUrl}`);
+      setSharePost(null);
+      setShareFeedback("Shared in messages.");
+    } catch (requestError) {
+      setShareError(requestError instanceof Error ? requestError.message : "Could not share this post.");
+    } finally {
+      setShareSending(false);
     }
   }
 
@@ -214,6 +285,27 @@ export function HomePage() {
             {storyError && <p role="alert" className="mt-3 text-xs text-red-500">{storyError}</p>}
           </section>
 
+          <div className="mb-4 flex gap-2 rounded-2xl border border-line/[0.08] bg-surface/80 p-1.5" role="tablist" aria-label="Feed filter">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={feedMode === "all"}
+              onClick={() => setFeedMode("all")}
+              className={`h-10 flex-1 rounded-xl text-xs font-extrabold uppercase tracking-wider transition ${feedMode === "all" ? "bg-primary text-white shadow-sm" : "text-muted hover:text-ink"}`}
+            >
+              For You
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={feedMode === "following"}
+              onClick={() => setFeedMode("following")}
+              className={`h-10 flex-1 rounded-xl text-xs font-extrabold uppercase tracking-wider transition ${feedMode === "following" ? "bg-primary text-white shadow-sm" : "text-muted hover:text-ink"}`}
+            >
+              Following
+            </button>
+          </div>
+
           {error && <p role="alert" className="mb-4 rounded-2xl bg-red-500/10 p-4 text-sm text-red-500">{error}</p>}
           {loading && (
             <div className="space-y-5" aria-label="Loading feed">
@@ -242,9 +334,22 @@ export function HomePage() {
                 post={post}
                 currentUserId={user?.id}
                 onDeleted={() => setPosts((current) => current.filter((item) => item.id !== post.id))}
+                onShareToMessages={() => void openPostShare(post)}
               />
             ))}
           </div>
+          {hasMore && (
+            <div className="mt-6 text-center">
+              <button
+                type="button"
+                onClick={() => void loadMorePosts()}
+                disabled={loadingMore}
+                className="h-11 rounded-full border border-line/[0.12] bg-surface px-6 text-xs font-bold hover:bg-elevated disabled:opacity-50"
+              >
+                {loadingMore ? "Loading…" : "Load more posts"}
+              </button>
+            </div>
+          )}
         </main>
 
         <aside className="hidden xl:block">
@@ -291,6 +396,75 @@ export function HomePage() {
           onDelete={() => void removeActiveStory()}
           onUpdate={updateActiveStory}
         />
+      )}
+
+      {sharePost && (
+        <div
+          className="fixed inset-0 z-[120] grid place-items-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !shareSending) setSharePost(null);
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="share-post-title"
+            className="max-h-[80dvh] w-full max-w-sm overflow-hidden rounded-[24px] border border-line/[0.10] bg-surface shadow-2xl"
+          >
+            <header className="flex h-14 items-center border-b border-line/[0.08] px-4">
+              <h2 id="share-post-title" className="font-extrabold">Share in messages</h2>
+              <button
+                type="button"
+                onClick={() => setSharePost(null)}
+                disabled={shareSending}
+                className="ml-auto grid h-9 w-9 place-items-center rounded-full bg-canvas text-muted disabled:opacity-50"
+                aria-label="Close share dialog"
+              >
+                <X size={17} />
+              </button>
+            </header>
+            <div className="max-h-[calc(80dvh-56px)] overflow-y-auto p-4">
+              <p className="mb-3 text-xs leading-5 text-muted">
+                Choose someone you follow to send @{sharePost.author_username}’s {sharePost.kind}.
+              </p>
+              {shareError && <p role="alert" className="mb-3 rounded-xl bg-red-500/10 p-3 text-xs text-red-500">{shareError}</p>}
+              {shareLoading && <p className="py-6 text-center text-sm text-muted">Loading people…</p>}
+              {!shareLoading && shareUsers.length === 0 && !shareError && (
+                <p className="rounded-2xl border border-line/[0.08] p-5 text-center text-sm text-muted">Follow someone to start a conversation before sharing.</p>
+              )}
+              {!shareLoading && shareUsers.map((person) => (
+                <button
+                  type="button"
+                  key={person.id}
+                  onClick={() => setShareRecipientId(person.id)}
+                  aria-pressed={shareRecipientId === person.id}
+                  className={`mb-1 flex w-full items-center gap-3 rounded-2xl p-3 text-left transition ${shareRecipientId === person.id ? "bg-primary/10 ring-1 ring-primary/25" : "hover:bg-canvas/70"}`}
+                >
+                  <ProfileAvatar name={person.full_name} avatarUrl={person.avatar_url} size="sm" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-bold">{person.full_name}</span>
+                    <span className="block truncate text-xs text-muted">@{person.username}</span>
+                  </span>
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => void sendPostToMessage()}
+                disabled={shareLoading || shareSending || shareRecipientId === null}
+                className="mt-4 h-11 w-full rounded-xl bg-primary text-sm font-bold text-white disabled:opacity-50"
+              >
+                {shareSending ? "Sending…" : "Send"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {shareFeedback && (
+        <div role="status" className="fixed bottom-20 left-1/2 z-[110] flex -translate-x-1/2 items-center gap-3 rounded-full border border-line/[0.10] bg-surface px-4 py-2 text-sm shadow-xl">
+          {shareFeedback}
+          <button type="button" onClick={() => setShareFeedback("")} aria-label="Dismiss share status" className="grid h-6 w-6 place-items-center rounded-full text-muted hover:bg-elevated"><X size={14} /></button>
+        </div>
       )}
     </div>
   );

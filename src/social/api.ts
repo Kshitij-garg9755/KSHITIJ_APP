@@ -126,16 +126,31 @@ export const socialApi = {
     request<{ blocked: boolean }>(`/users/${userId}/block`, { method: "POST" }),
   unblockUser: (userId: number) =>
     request<{ blocked: boolean; changed: boolean }>(`/users/${userId}/block`, { method: "DELETE" }),
-  listPosts: (kind?: "post" | "reel", authorId?: number, postId?: number, beforeId?: number, limit?: number) => {
+  listPosts: (
+    kind?: "post" | "reel",
+    authorId?: number,
+    postId?: number,
+    beforeId?: number,
+    limit?: number,
+    options?: { q?: string; followingOnly?: boolean },
+  ) => {
     const query = new URLSearchParams();
     if (kind) query.set("kind", kind);
     if (authorId) query.set("author_id", String(authorId));
     if (postId) query.set("post_id", String(postId));
     if (beforeId) query.set("before_id", String(beforeId));
     if (limit) query.set("limit", String(limit));
+    if (options?.q) query.set("q", options.q);
+    if (options?.followingOnly) query.set("following_only", "true");
     const suffix = query.size ? `?${query.toString()}` : "";
     return request<{ posts: SocialPost[]; has_more?: boolean }>(`/posts${suffix}`);
   },
+  updatePostCaption: (postId: number, caption: string) =>
+    request<{ id: number; caption: string }>(`/posts/${postId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ caption }),
+    }),
   listSavedPosts: () => request<{ posts: SocialPost[] }>("/posts/saved"),
   createPost: (input: { caption: string; kind: "post" | "reel"; file?: File }) => {
     const body = new FormData();

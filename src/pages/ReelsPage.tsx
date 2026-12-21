@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { Clapperboard, Heart, LoaderCircle, MessageCircle, RefreshCw, Volume2, VolumeX, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
+import { CaptionText } from "@/social/CaptionText";
 import { PostActions } from "@/social/PostActions";
 import { socialApi, type MessageUser, type SocialPost } from "@/social/api";
 
@@ -394,7 +395,7 @@ export function ReelsPage() {
               </div>
               <Link to={`/messages?userId=${reel.author_id}`} className="flex h-9 items-center gap-1.5 rounded-full border border-white/20 bg-black/30 px-3 text-xs font-bold backdrop-blur-md transition hover:bg-white/15" aria-label={`Message ${reel.author_name}`}><MessageCircle size={15} /> Message</Link>
             </div>
-            {reel.caption && <p className="mb-3 line-clamp-2 max-w-[92%] text-sm leading-5 text-white/90">{reel.caption}</p>}
+            {reel.caption && <p className="mb-3 line-clamp-2 max-w-[92%] text-sm leading-5 text-white/90"><CaptionText text={reel.caption} dark /></p>}
             <div className="rounded-[18px] border border-white/10 bg-black/30 pt-3 backdrop-blur-md">
               <PostActions
                 post={reel}

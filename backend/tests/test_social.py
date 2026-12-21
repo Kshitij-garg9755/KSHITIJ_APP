@@ -1154,6 +1154,33 @@ class SocialApiTests(unittest.TestCase):
         self.assertEqual(unsaved.json(), {"saved": False})
         self.assertEqual(self.second.get("/api/posts/saved").json()["posts"], [])
 
+    def test_posts_caption_search_following_filter_and_caption_edit(self):
+        author = self.register(self.first, "creator@gmail.com", "Creator")
+        viewer = self.register(self.second, "reader@gmail.com", "Reader")
+
+        post_res = self.first.post("/api/posts", data={"kind": "post", "caption": "Sunset vibes #travel"})
+        self.assertEqual(post_res.status_code, 201)
+        post_id = post_res.json()["post"]["id"]
+
+        # Search by hashtag
+        search_res = self.second.get("/api/posts?q=%23TRAVEL")
+        self.assertEqual(search_res.status_code, 200)
+        self.assertEqual([item["id"] for item in search_res.json()["posts"]], [post_id])
+
+        # Following-only filter before following
+        following_before = self.second.get("/api/posts?following_only=true")
+        self.assertEqual(following_before.status_code, 200)
+        self.assertEqual(following_before.json()["posts"], [])
+
+        # Edit caption: non-owner gets 404, owner succeeds
+        self.assertEqual(
+            self.second.patch(f"/api/posts/{post_id}", json={"caption": "Hacked"}).status_code,
+            404,
+        )
+        edited = self.first.patch(f"/api/posts/{post_id}", json={"caption": "Updated #nature"})
+        self.assertEqual(edited.status_code, 200)
+        self.assertEqual(edited.json()["caption"], "Updated #nature")
+
 
 if __name__ == "__main__":
     unittest.main()

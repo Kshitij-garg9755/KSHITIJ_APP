@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { Search } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { socialApi, type SocialPost, type SocialUser } from "@/social/api";
@@ -8,7 +8,9 @@ import { seekVideoPreviewFrame } from "@/social/seekVideoPreviewFrame";
 type ExploreFilter = "All" | "Posts" | "Reels";
 
 export function ExplorePage() {
-  const [query, setQuery] = useState("");
+  const [searchParams] = useSearchParams();
+  const initialTag = searchParams.get("tag");
+  const [query, setQuery] = useState(initialTag ? `#${initialTag}` : "");
   const [filter, setFilter] = useState<ExploreFilter>("All");
   const [posts, setPosts] = useState<SocialPost[]>([]);
   const [users, setUsers] = useState<SocialUser[]>([]);
@@ -22,23 +24,31 @@ export function ExplorePage() {
   const kind = filter === "Posts" ? "post" : filter === "Reels" ? "reel" : undefined;
 
   useEffect(() => {
+    const tag = searchParams.get("tag");
+    if (tag) setQuery(`#${tag}`);
+  }, [searchParams]);
+
+  useEffect(() => {
     let active = true;
     setPostsLoading(true);
     setPostsError("");
-    socialApi.listPosts(kind)
-      .then(({ posts: loadedPosts }) => {
-        if (active) setPosts(loadedPosts);
-      })
-      .catch((requestError: unknown) => {
-        if (active) setPostsError(requestError instanceof Error ? requestError.message : "Could not load posts.");
-      })
-      .finally(() => {
-        if (active) setPostsLoading(false);
-      });
+    const timer = window.setTimeout(() => {
+      socialApi.listPosts(kind, undefined, undefined, undefined, 30, { q: query.trim() || undefined })
+        .then(({ posts: loadedPosts }) => {
+          if (active) setPosts(loadedPosts);
+        })
+        .catch((requestError: unknown) => {
+          if (active) setPostsError(requestError instanceof Error ? requestError.message : "Could not load posts.");
+        })
+        .finally(() => {
+          if (active) setPostsLoading(false);
+        });
+    }, 180);
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
-  }, [kind, refreshKey]);
+  }, [kind, query, refreshKey]);
 
   useEffect(() => {
     let active = true;
@@ -85,7 +95,7 @@ export function ExplorePage() {
       </header>
       <label className="flex h-12 items-center rounded-2xl border border-line/[0.08] bg-surface px-4">
         <Search size={19} className="text-muted" />
-        <input value={query} onChange={(event) => setQuery(event.target.value)} className="h-full flex-1 bg-transparent px-3 text-sm outline-none placeholder:text-muted" placeholder="Search people by name or username" aria-label="Search people" />
+        <input value={query} onChange={(event) => setQuery(event.target.value)} className="h-full flex-1 bg-transparent px-3 text-sm outline-none placeholder:text-muted" placeholder="Search people, captions, or #hashtags" aria-label="Search people and posts" />
       </label>
 
       <section className="mt-6" aria-label="People">

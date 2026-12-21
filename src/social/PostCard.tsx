@@ -1,22 +1,49 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { Heart, MoreHorizontal } from "lucide-react";
+import { Check, Heart, MoreHorizontal, Pencil, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
+import { CaptionText } from "@/social/CaptionText";
 import { PostActions } from "@/social/PostActions";
 import { socialApi, type SocialPost } from "@/social/api";
 import { formatRelativeTime } from "@/social/formatRelativeTime";
 import { seekVideoPreviewFrame } from "@/social/seekVideoPreviewFrame";
 
-export function PostCard({ post, currentUserId, onDeleted }: { post: SocialPost; currentUserId?: number; onDeleted?: () => void }) {
+export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: {
+  post: SocialPost;
+  currentUserId?: number;
+  onDeleted?: () => void;
+  onShareToMessages?: () => void;
+}) {
   const isMine = post.author_id === currentUserId;
   const videoRef = useRef<HTMLVideoElement>(null);
   const [playbackError, setPlaybackError] = useState("");
   const [localPost, setLocalPost] = useState(post);
   const [heartBurst, setHeartBurst] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [captionDraft, setCaptionDraft] = useState(post.caption);
+  const [savingCaption, setSavingCaption] = useState(false);
+  const [captionError, setCaptionError] = useState("");
 
   useEffect(() => {
     setLocalPost(post);
+    setCaptionDraft(post.caption);
   }, [post]);
+
+  async function saveCaption() {
+    if (savingCaption) return;
+    setSavingCaption(true);
+    setCaptionError("");
+    try {
+      const updated = await socialApi.updatePostCaption(localPost.id, captionDraft.trim());
+      setLocalPost((current) => ({ ...current, caption: updated.caption }));
+      setEditing(false);
+    } catch (requestError) {
+      setCaptionError(requestError instanceof Error ? requestError.message : "Could not update caption.");
+    } finally {
+      setSavingCaption(false);
+    }
+  }
 
   async function handleDoubleTapLike() {
     setHeartBurst(true);
@@ -74,7 +101,36 @@ export function PostCard({ post, currentUserId, onDeleted }: { post: SocialPost;
           </Link>
           <p className="mt-0.5 text-[11px] capitalize text-muted">{post.kind}</p>
         </div>
-        <span className="grid h-9 w-9 place-items-center text-muted" aria-hidden="true"><MoreHorizontal size={21} /></span>
+        <div className="relative">
+          {isMine ? (
+            <button
+              type="button"
+              onClick={() => setMenuOpen((open) => !open)}
+              className="grid h-9 w-9 place-items-center rounded-full text-muted hover:bg-elevated hover:text-ink"
+              aria-label="Post options"
+            >
+              <MoreHorizontal size={21} />
+            </button>
+          ) : (
+            <span className="grid h-9 w-9 place-items-center text-muted" aria-hidden="true"><MoreHorizontal size={21} /></span>
+          )}
+          {menuOpen && isMine && (
+            <div className="absolute right-0 top-10 z-20 w-40 rounded-2xl border border-line/[0.10] bg-surface p-1.5 shadow-xl">
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setEditing(true);
+                  setCaptionDraft(localPost.caption);
+                  setCaptionError("");
+                }}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-bold hover:bg-elevated"
+              >
+                <Pencil size={14} /> Edit caption
+              </button>
+            </div>
+          )}
+        </div>
       </header>
 
       {post.media_url && (
@@ -105,12 +161,12 @@ export function PostCard({ post, currentUserId, onDeleted }: { post: SocialPost;
         </div>
       )}
       {playbackError && <p role="status" className="bg-black/70 px-4 py-2 text-xs text-white/80">{playbackError}</p>}
-      {!post.media_url && post.caption && (
+      {!post.media_url && localPost.caption && !editing && (
         <div
           onDoubleClick={() => void handleDoubleTapLike()}
           className="relative flex min-h-48 select-none items-center justify-center bg-gradient-to-br from-primary/10 via-surface to-secondary/10 px-8 py-10 text-center"
         >
-          <p className="whitespace-pre-wrap text-xl font-semibold leading-8">{post.caption}</p>
+          <p className="whitespace-pre-wrap text-xl font-semibold leading-8"><CaptionText text={localPost.caption} /></p>
           {heartBurst && (
             <div className="pointer-events-none absolute inset-0 grid place-items-center">
               <Heart size={84} className="animate-ping text-rose-500 drop-shadow-lg" fill="currentColor" />
@@ -119,13 +175,45 @@ export function PostCard({ post, currentUserId, onDeleted }: { post: SocialPost;
         </div>
       )}
 
-      {post.caption && post.media_url && (
+      {editing && (
+        <div className="px-4 pb-3 pt-3">
+          <textarea
+            value={captionDraft}
+            onChange={(event) => setCaptionDraft(event.target.value)}
+            maxLength={2200}
+            rows={3}
+            className="w-full rounded-xl border border-line/[0.12] bg-canvas p-3 text-sm outline-none focus:border-primary"
+            placeholder="Write a caption…"
+          />
+          {captionError && <p role="alert" className="mt-1 text-xs text-red-500">{captionError}</p>}
+          <div className="mt-2 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setEditing(false)}
+              disabled={savingCaption}
+              className="inline-flex h-8 items-center gap-1 rounded-full bg-elevated px-3 text-xs font-bold"
+            >
+              <X size={14} /> Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveCaption()}
+              disabled={savingCaption}
+              className="inline-flex h-8 items-center gap-1 rounded-full bg-primary px-3 text-xs font-bold text-white disabled:opacity-50"
+            >
+              <Check size={14} /> {savingCaption ? "Saving…" : "Save"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {localPost.caption && post.media_url && !editing && (
         <p className="whitespace-pre-wrap px-4 pb-2 pt-3 text-sm leading-6">
           <Link to={`/profile/${encodeURIComponent(post.author_username)}`} className="mr-1.5 font-bold">{isMine ? "You" : post.author_name}</Link>
-          {post.caption}
+          <CaptionText text={localPost.caption} />
         </p>
       )}
-      <PostActions post={localPost} onDeleted={onDeleted} />
+      <PostActions post={localPost} onDeleted={onDeleted} onShareToMessages={onShareToMessages} />
       <time dateTime={new Date(post.created_at * 1000).toISOString()} className="block px-4 pb-4 text-[10px] uppercase tracking-wide text-muted">
         {formatRelativeTime(post.created_at)}
       </time>
