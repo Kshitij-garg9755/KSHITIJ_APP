@@ -11,6 +11,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Repeat2,
   Send,
   Volume2,
   VolumeX,
@@ -400,6 +401,35 @@ export function ReelsPage() {
     }
   }
 
+  async function toggleRepost(reel: SocialPost) {
+    const next = !reel.reposted_by_me;
+    const prevCount = reel.repost_count ?? 0;
+    setReels((current) =>
+      current.map((item) =>
+        item.id === reel.id
+          ? { ...item, reposted_by_me: next, repost_count: Math.max(0, prevCount + (next ? 1 : -1)) }
+          : item,
+      ),
+    );
+    showToast(next ? "Reposted to your profile" : "Repost removed");
+    try {
+      const result = next
+        ? await socialApi.repostPost(reel.id)
+        : await socialApi.unrepostPost(reel.id);
+      setReels((current) =>
+        current.map((item) =>
+          item.id === reel.id ? { ...item, reposted_by_me: result.reposted, repost_count: result.repost_count } : item,
+        ),
+      );
+    } catch {
+      setReels((current) =>
+        current.map((item) =>
+          item.id === reel.id ? { ...item, reposted_by_me: !next, repost_count: prevCount } : item,
+        ),
+      );
+    }
+  }
+
   async function copyReelLink(reel: SocialPost) {
     const url = `${window.location.origin}/reels?userId=${reel.author_id}&post=${reel.id}`;
     try {
@@ -664,6 +694,21 @@ export function ReelsPage() {
                       <MessageCircle size={24} />
                     </span>
                     <span className="mt-0.5 text-[11px] font-bold drop-shadow">{formatCompactCount(reel.comment_count)}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void toggleRepost(reel)}
+                    aria-label={reel.reposted_by_me ? "Undo repost" : "Repost reel"}
+                    aria-pressed={Boolean(reel.reposted_by_me)}
+                    className="flex flex-col items-center"
+                  >
+                    <span className={`grid h-11 w-11 place-items-center rounded-full bg-black/35 backdrop-blur-md transition active:scale-90 ${reel.reposted_by_me ? "text-emerald-400" : "text-white"}`}>
+                      <Repeat2 size={22} />
+                    </span>
+                    {(reel.repost_count ?? 0) > 0 && (
+                      <span className="mt-0.5 text-[11px] font-bold drop-shadow">{formatCompactCount(reel.repost_count ?? 0)}</span>
+                    )}
                   </button>
 
                   <button

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bookmark, Eye, Heart, Link2, MessageCircle, Send } from "lucide-react";
+import { Bookmark, Eye, Heart, Link2, MessageCircle, Repeat2, Send } from "lucide-react";
 import { CommentsSheet } from "@/social/CommentsSheet";
 import { LikesModal } from "@/social/LikesModal";
 import { socialApi, type SocialPost } from "@/social/api";
@@ -13,6 +13,8 @@ export function PostActions({ post, dark = false, onDeleted, onShareToMessages }
 }) {
   const [liked, setLiked] = useState(post.liked_by_me);
   const [likeCount, setLikeCount] = useState(post.like_count);
+  const [reposted, setReposted] = useState(Boolean(post.reposted_by_me));
+  const [repostCount, setRepostCount] = useState(post.repost_count ?? 0);
   const [saved, setSaved] = useState(Boolean(post.saved_by_me));
   const [commentCount, setCommentCount] = useState(post.comment_count);
   const [commentsOpen, setCommentsOpen] = useState(false);
@@ -25,9 +27,11 @@ export function PostActions({ post, dark = false, onDeleted, onShareToMessages }
   useEffect(() => {
     setLiked(post.liked_by_me);
     setLikeCount(post.like_count);
+    setReposted(Boolean(post.reposted_by_me));
+    setRepostCount(post.repost_count ?? 0);
     setSaved(Boolean(post.saved_by_me));
     setCommentCount(post.comment_count);
-  }, [post.id, post.liked_by_me, post.like_count, post.saved_by_me, post.comment_count]);
+  }, [post.id, post.liked_by_me, post.like_count, post.reposted_by_me, post.repost_count, post.saved_by_me, post.comment_count]);
 
   function showShareStatus(message: string) {
     setShareMessage(message);
@@ -54,6 +58,25 @@ export function PostActions({ post, dark = false, onDeleted, onShareToMessages }
       setLiked(!nextLiked);
       setLikeCount(prevCount);
       setError(requestError instanceof Error ? requestError.message : "Could not update like.");
+    }
+  }
+
+  async function toggleRepost() {
+    const next = !reposted;
+    const prev = repostCount;
+    setReposted(next);
+    setRepostCount(Math.max(0, prev + (next ? 1 : -1)));
+    showShareStatus(next ? "Reposted to your profile." : "Repost removed.");
+    try {
+      const result = next
+        ? await socialApi.repostPost(post.id)
+        : await socialApi.unrepostPost(post.id);
+      setReposted(result.reposted);
+      setRepostCount(result.repost_count);
+    } catch (requestError) {
+      setReposted(!next);
+      setRepostCount(prev);
+      setError(requestError instanceof Error ? requestError.message : "Could not update repost.");
     }
   }
 
@@ -112,6 +135,16 @@ export function PostActions({ post, dark = false, onDeleted, onShareToMessages }
           aria-label="View comments"
         >
           <MessageCircle size={23} />
+        </button>
+        <button
+          type="button"
+          onClick={() => void toggleRepost()}
+          className={`inline-flex items-center gap-1 transition active:scale-90 ${reposted ? "text-emerald-500" : dark ? "text-white" : "text-ink"}`}
+          aria-label={reposted ? "Undo repost" : "Repost"}
+          aria-pressed={reposted}
+        >
+          <Repeat2 size={22} />
+          {repostCount > 0 && <span className="text-xs font-bold">{repostCount}</span>}
         </button>
         {onShareToMessages ? (
           <button

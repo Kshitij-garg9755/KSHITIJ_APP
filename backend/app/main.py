@@ -210,6 +210,7 @@ class PrivacyUpdate(BaseModel):
 class MessageCreate(BaseModel):
     recipient_id: int = Field(gt=0)
     body: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
+    reply_to_id: int | None = Field(default=None, gt=0)
 
     @field_validator("body")
     @classmethod
@@ -218,6 +219,34 @@ class MessageCreate(BaseModel):
         if not normalized:
             raise ValueError("Message cannot be empty")
         return normalized
+
+
+class MessageUpdateRequest(BaseModel):
+    body: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
+
+    @field_validator("body")
+    @classmethod
+    def validate_body(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Message cannot be empty")
+        return normalized
+
+
+class MessageReactionRequest(BaseModel):
+    emoji: str = Field(min_length=1, max_length=12)
+
+    @field_validator("emoji")
+    @classmethod
+    def validate_emoji(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Emoji cannot be empty")
+        return normalized
+
+
+class MessagesReadRequest(BaseModel):
+    with_user_id: int = Field(gt=0)
 
 
 class PushTokenRequest(BaseModel):
@@ -566,6 +595,31 @@ def _initialize_database(database_path: str) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_post_views_post
                 ON post_views(post_id);
+            CREATE TABLE IF NOT EXISTS post_reposts (
+                post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (post_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_post_reposts_user_created
+                ON post_reposts(user_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS story_views (
+                story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+                viewer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                viewed_at INTEGER NOT NULL,
+                PRIMARY KEY (story_id, viewer_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_story_views_story
+                ON story_views(story_id, viewed_at DESC);
+            CREATE TABLE IF NOT EXISTS message_reactions (
+                message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                emoji TEXT NOT NULL CHECK (length(emoji) BETWEEN 1 AND 12),
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (message_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_message_reactions_msg
+                ON message_reactions(message_id);
             CREATE TABLE IF NOT EXISTS comments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
@@ -782,6 +836,25 @@ def _initialize_database(database_path: str) -> None:
                 connection.execute(
                     "ALTER TABLE users ADD COLUMN is_verified INTEGER NOT NULL DEFAULT 0"
                 )
+        if is_postgres:
+            connection.execute("ALTER TABLE posts ADD COLUMN IF NOT EXISTS archived_at INTEGER")
+            connection.execute("ALTER TABLE posts ADD COLUMN IF NOT EXISTS pinned_at INTEGER")
+            connection.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_id INTEGER")
+            connection.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at INTEGER")
+            connection.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at INTEGER")
+        else:
+            post_cols = {row["name"] for row in connection.execute("PRAGMA table_info(posts)").fetchall()}
+            if "archived_at" not in post_cols:
+                connection.execute("ALTER TABLE posts ADD COLUMN archived_at INTEGER")
+            if "pinned_at" not in post_cols:
+                connection.execute("ALTER TABLE posts ADD COLUMN pinned_at INTEGER")
+            msg_cols = {row["name"] for row in connection.execute("PRAGMA table_info(messages)").fetchall()}
+            if "reply_to_id" not in msg_cols:
+                connection.execute("ALTER TABLE messages ADD COLUMN reply_to_id INTEGER")
+            if "edited_at" not in msg_cols:
+                connection.execute("ALTER TABLE messages ADD COLUMN edited_at INTEGER")
+            if "read_at" not in msg_cols:
+                connection.execute("ALTER TABLE messages ADD COLUMN read_at INTEGER")
         connection.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower
@@ -2213,7 +2286,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         JOIN users commenter ON commenter.id = sc.author_id
                         WHERE sc.story_id = s.id
                           AND commenter.deactivated_at IS NULL
-                          AND commenter.deletion_requested_at IS NULL) AS comment_count
+                          AND commenter.deletion_requested_at IS NULL) AS comment_count,
+                       (SELECT COUNT(*) FROM story_views sv
+                        JOIN users viewer ON viewer.id = sv.viewer_id
+                        WHERE sv.story_id = s.id
+                          AND viewer.deactivated_at IS NULL
+                          AND viewer.deletion_requested_at IS NULL) AS view_count
                 FROM stories s
                 JOIN users u ON u.id = s.author_id
                 JOIN media_assets m ON m.id = s.media_id
@@ -2250,6 +2328,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "like_count": row["like_count"],
                     "liked_by_me": bool(row["liked_by_me"]),
                     "comment_count": row["comment_count"],
+                    "view_count": row["view_count"] if row["author_id"] == user["id"] else 0,
                 }
                 for row in rows
             ]
@@ -2317,12 +2396,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "like_count": 0,
                     "liked_by_me": False,
                     "comment_count": 0,
+                    "view_count": 0,
                 }
             }
         finally:
             if stored_media and not committed:
                 _delete_stored_media(config, stored_media[1])
             await file.close()
+
+    @app.post("/api/stories/{story_id}/view")
+    def record_story_view(story_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            story = connection.execute(
+                "SELECT id, author_id FROM stories WHERE id = ? AND expires_at > ?",
+                (story_id, now),
+            ).fetchone()
+            if story is None or not _can_view_profile_content(connection, story["author_id"], user["id"]):
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            if story["author_id"] != user["id"]:
+                connection.execute(
+                    "INSERT OR IGNORE INTO story_views(story_id, viewer_id, viewed_at) VALUES (?, ?, ?)",
+                    (story_id, user["id"], now),
+                )
+            view_count = connection.execute(
+                "SELECT COUNT(*) AS c FROM story_views WHERE story_id = ?",
+                (story_id,),
+            ).fetchone()["c"]
+            connection.commit()
+        return {"view_count": view_count}
+
+    @app.get("/api/stories/{story_id}/viewers")
+    def list_story_viewers(story_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            story = connection.execute(
+                "SELECT id FROM stories WHERE id = ? AND author_id = ?",
+                (story_id, user["id"]),
+            ).fetchone()
+            if story is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+            rows = connection.execute(
+                """
+                SELECT u.id, u.username, u.full_name, u.is_verified, pr.avatar_media_id, sv.viewed_at
+                FROM story_views sv
+                JOIN users u ON u.id = sv.viewer_id
+                LEFT JOIN profiles pr ON pr.user_id = u.id
+                WHERE sv.story_id = ?
+                  AND u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
+                ORDER BY sv.viewed_at DESC
+                LIMIT 100
+                """,
+                (story_id,),
+            ).fetchall()
+        return {
+            "viewers": [
+                {
+                    "id": row["id"],
+                    "username": row["username"],
+                    "full_name": row["full_name"],
+                    "is_verified": bool(row["is_verified"]),
+                    "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "viewed_at": row["viewed_at"],
+                }
+                for row in rows
+            ]
+        }
 
     @app.delete("/api/stories/{story_id}")
     def delete_story(story_id: int, user: dict = Depends(current_user)):
@@ -2528,6 +2669,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid post type")
         filters: list[str] = [
             "u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL",
+            "p.archived_at IS NULL",
             "(p.author_id = ? OR u.is_private = 0 OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = p.author_id))",
             "NOT EXISTS(SELECT 1 FROM user_blocks b WHERE (b.blocker_id = ? AND b.blocked_id = p.author_id) OR (b.blocker_id = p.author_id AND b.blocked_id = ?))",
         ]
@@ -2554,12 +2696,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             filters.append("LOWER(p.caption) LIKE LOWER(?)")
             parameters.append(f"%{search_term}%")
         parameters.append(limit + 1)
+        order_clause = (
+            "(CASE WHEN p.pinned_at IS NOT NULL THEN 0 ELSE 1 END), p.pinned_at DESC, p.id DESC"
+            if author_id is not None
+            else "p.id DESC"
+        )
         with _database_connection(config.database_path) as connection:
             rows = connection.execute(
                 f"""
                 SELECT p.id, p.author_id, u.username AS author_username,
-                       u.full_name AS author_name, p.media_id, ma.content_type AS media_type,
+                       u.full_name AS author_name, u.is_verified AS author_is_verified,
+                       p.media_id, ma.content_type AS media_type,
                        pr.avatar_media_id, p.kind, p.caption, p.created_at,
+                       p.pinned_at, p.archived_at,
                        (SELECT COUNT(*) FROM post_likes pl
                         JOIN users liker ON liker.id = pl.user_id
                         WHERE pl.post_id = p.id
@@ -2575,6 +2724,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         WHERE pv.post_id = p.id
                           AND viewer.deactivated_at IS NULL
                           AND viewer.deletion_requested_at IS NULL) AS view_count,
+                       (SELECT COUNT(*) FROM post_reposts rp
+                        JOIN users reposter ON reposter.id = rp.user_id
+                        WHERE rp.post_id = p.id
+                          AND reposter.deactivated_at IS NULL
+                          AND reposter.deletion_requested_at IS NULL) AS repost_count,
                        EXISTS(
                            SELECT 1 FROM post_likes pl
                            WHERE pl.post_id = p.id AND pl.user_id = ?
@@ -2582,15 +2736,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        EXISTS(
                            SELECT 1 FROM post_saves ps
                            WHERE ps.post_id = p.id AND ps.user_id = ?
-                       ) AS saved_by_me
+                       ) AS saved_by_me,
+                       EXISTS(
+                           SELECT 1 FROM post_reposts rp
+                           WHERE rp.post_id = p.id AND rp.user_id = ?
+                       ) AS reposted_by_me
                 FROM posts p
                 JOIN users u ON u.id = p.author_id
                 LEFT JOIN media_assets ma ON ma.id = p.media_id
                 LEFT JOIN profiles pr ON pr.user_id = u.id
                 WHERE {' AND '.join(filters)}
-                ORDER BY p.id DESC LIMIT ?
+                ORDER BY {order_clause} LIMIT ?
                 """,
-                (user["id"], user["id"], *parameters),
+                (user["id"], user["id"], user["id"], *parameters),
             ).fetchall()
         has_more = len(rows) > limit
         rows = rows[:limit]
@@ -2601,22 +2759,225 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "author_id": row["author_id"],
                     "author_username": row["author_username"],
                     "author_name": row["author_name"],
+                    "author_is_verified": bool(row["author_is_verified"]),
                     "author_avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
                     "media_url": f"/api/media/{row['media_id']}" if row["media_id"] else None,
                     "media_type": row["media_type"],
                     "kind": row["kind"],
                     "caption": row["caption"],
                     "created_at": row["created_at"],
+                    "pinned": row["pinned_at"] is not None,
+                    "archived": row["archived_at"] is not None,
                     "like_count": row["like_count"],
                     "comment_count": row["comment_count"],
                     "view_count": row["view_count"],
+                    "repost_count": row["repost_count"],
                     "liked_by_me": bool(row["liked_by_me"]),
                     "saved_by_me": bool(row["saved_by_me"]),
+                    "reposted_by_me": bool(row["reposted_by_me"]),
                 }
                 for row in rows
             ],
             "has_more": has_more,
         }
+
+    @app.get("/api/posts/archived")
+    def list_archived_posts(user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT p.id, p.author_id, u.username AS author_username,
+                       u.full_name AS author_name, u.is_verified AS author_is_verified,
+                       p.media_id, ma.content_type AS media_type,
+                       pr.avatar_media_id, p.kind, p.caption, p.created_at, p.archived_at
+                FROM posts p
+                JOIN users u ON u.id = p.author_id
+                LEFT JOIN media_assets ma ON ma.id = p.media_id
+                LEFT JOIN profiles pr ON pr.user_id = u.id
+                WHERE p.author_id = ? AND p.archived_at IS NOT NULL
+                ORDER BY p.archived_at DESC, p.id DESC
+                """,
+                (user["id"],),
+            ).fetchall()
+        return {
+            "posts": [
+                {
+                    "id": row["id"],
+                    "author_id": row["author_id"],
+                    "author_username": row["author_username"],
+                    "author_name": row["author_name"],
+                    "author_is_verified": bool(row["author_is_verified"]),
+                    "author_avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "media_url": f"/api/media/{row['media_id']}" if row["media_id"] else None,
+                    "media_type": row["media_type"],
+                    "kind": row["kind"],
+                    "caption": row["caption"],
+                    "created_at": row["created_at"],
+                    "archived": True,
+                    "pinned": False,
+                    "like_count": 0,
+                    "comment_count": 0,
+                    "view_count": 0,
+                    "repost_count": 0,
+                    "liked_by_me": False,
+                    "saved_by_me": False,
+                    "reposted_by_me": False,
+                }
+                for row in rows
+            ]
+        }
+
+    @app.get("/api/posts/reposts")
+    def list_reposted_posts(
+        user_id: int | None = Query(default=None, gt=0),
+        user: dict = Depends(current_user),
+    ):
+        target_id = user_id or user["id"]
+        with _database_connection(config.database_path) as connection:
+            if not _can_view_profile_content(connection, target_id, user["id"]):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+            rows = connection.execute(
+                """
+                SELECT p.id, p.author_id, u.username AS author_username,
+                       u.full_name AS author_name, u.is_verified AS author_is_verified,
+                       p.media_id, ma.content_type AS media_type,
+                       pr.avatar_media_id, p.kind, p.caption, p.created_at,
+                       (SELECT COUNT(*) FROM post_likes pl WHERE pl.post_id = p.id) AS like_count,
+                       (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count,
+                       (SELECT COUNT(*) FROM post_views pv WHERE pv.post_id = p.id) AS view_count,
+                       (SELECT COUNT(*) FROM post_reposts r2 WHERE r2.post_id = p.id) AS repost_count,
+                       EXISTS(SELECT 1 FROM post_likes pl WHERE pl.post_id = p.id AND pl.user_id = ?) AS liked_by_me,
+                       EXISTS(SELECT 1 FROM post_saves ps WHERE ps.post_id = p.id AND ps.user_id = ?) AS saved_by_me,
+                       EXISTS(SELECT 1 FROM post_reposts r3 WHERE r3.post_id = p.id AND r3.user_id = ?) AS reposted_by_me
+                FROM post_reposts rp
+                JOIN posts p ON p.id = rp.post_id
+                JOIN users u ON u.id = p.author_id
+                LEFT JOIN media_assets ma ON ma.id = p.media_id
+                LEFT JOIN profiles pr ON pr.user_id = u.id
+                WHERE rp.user_id = ?
+                  AND p.archived_at IS NULL
+                  AND u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
+                  AND (p.author_id = ? OR u.is_private = 0 OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = p.author_id))
+                ORDER BY rp.created_at DESC, p.id DESC
+                """,
+                (user["id"], user["id"], user["id"], target_id, user["id"], user["id"]),
+            ).fetchall()
+        return {
+            "posts": [
+                {
+                    "id": row["id"],
+                    "author_id": row["author_id"],
+                    "author_username": row["author_username"],
+                    "author_name": row["author_name"],
+                    "author_is_verified": bool(row["author_is_verified"]),
+                    "author_avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "media_url": f"/api/media/{row['media_id']}" if row["media_id"] else None,
+                    "media_type": row["media_type"],
+                    "kind": row["kind"],
+                    "caption": row["caption"],
+                    "created_at": row["created_at"],
+                    "pinned": False,
+                    "archived": False,
+                    "like_count": row["like_count"],
+                    "comment_count": row["comment_count"],
+                    "view_count": row["view_count"],
+                    "repost_count": row["repost_count"],
+                    "liked_by_me": bool(row["liked_by_me"]),
+                    "saved_by_me": bool(row["saved_by_me"]),
+                    "reposted_by_me": bool(row["reposted_by_me"]),
+                }
+                for row in rows
+            ]
+        }
+
+    @app.post("/api/posts/{post_id}/archive")
+    def archive_post(post_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            updated = connection.execute(
+                "UPDATE posts SET archived_at = ?, pinned_at = NULL WHERE id = ? AND author_id = ?",
+                (now, post_id, user["id"]),
+            ).rowcount
+            if not updated:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            connection.commit()
+        return {"archived": True}
+
+    @app.delete("/api/posts/{post_id}/archive")
+    def unarchive_post(post_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            updated = connection.execute(
+                "UPDATE posts SET archived_at = NULL WHERE id = ? AND author_id = ?",
+                (post_id, user["id"]),
+            ).rowcount
+            if not updated:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            connection.commit()
+        return {"archived": False}
+
+    @app.post("/api/posts/{post_id}/pin")
+    def pin_post(post_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            updated = connection.execute(
+                "UPDATE posts SET pinned_at = ? WHERE id = ? AND author_id = ? AND archived_at IS NULL",
+                (now, post_id, user["id"]),
+            ).rowcount
+            if not updated:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            connection.commit()
+        return {"pinned": True}
+
+    @app.delete("/api/posts/{post_id}/pin")
+    def unpin_post(post_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            updated = connection.execute(
+                "UPDATE posts SET pinned_at = NULL WHERE id = ? AND author_id = ?",
+                (post_id, user["id"]),
+            ).rowcount
+            if not updated:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            connection.commit()
+        return {"pinned": False}
+
+    @app.post("/api/posts/{post_id}/repost")
+    def repost_post(post_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            post = connection.execute(
+                """
+                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND p.archived_at IS NULL AND owner.deactivated_at IS NULL AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
+            ).fetchone()
+            if post is None or not _can_view_profile_content(connection, post["author_id"], user["id"]):
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            connection.execute(
+                "INSERT OR IGNORE INTO post_reposts(post_id, user_id, created_at) VALUES (?, ?, ?)",
+                (post_id, user["id"], now),
+            )
+            repost_count = connection.execute(
+                "SELECT COUNT(*) AS c FROM post_reposts WHERE post_id = ?", (post_id,)
+            ).fetchone()["c"]
+            connection.commit()
+        return {"reposted": True, "repost_count": repost_count}
+
+    @app.delete("/api/posts/{post_id}/repost")
+    def unrepost_post(post_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                "DELETE FROM post_reposts WHERE post_id = ? AND user_id = ?",
+                (post_id, user["id"]),
+            )
+            repost_count = connection.execute(
+                "SELECT COUNT(*) AS c FROM post_reposts WHERE post_id = ?", (post_id,)
+            ).fetchone()["c"]
+            connection.commit()
+        return {"reposted": False, "repost_count": repost_count}
 
     @app.get("/api/hashtags/trending")
     def list_trending_hashtags(
@@ -3872,11 +4233,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rows = connection.execute(
                 """
                 SELECT m.id, m.sender_id, m.recipient_id, m.body, m.created_at,
-                       ma.id AS attachment_id, ma.content_type AS media_type
+                       m.reply_to_id, m.edited_at, m.read_at,
+                       ma.id AS attachment_id, ma.content_type AS media_type,
+                       rm.sender_id AS reply_sender_id, rm.body AS reply_body, rma.content_type AS reply_media_type
                 FROM messages m
                 JOIN users sender ON sender.id = m.sender_id
                 JOIN users recipient ON recipient.id = m.recipient_id
                 LEFT JOIN media_assets ma ON ma.id = m.media_id
+                LEFT JOIN messages rm ON rm.id = m.reply_to_id
+                LEFT JOIN media_assets rma ON rma.id = rm.media_id
                 WHERE ((m.sender_id = ? AND m.recipient_id = ?)
                    OR (m.sender_id = ? AND m.recipient_id = ?))
                   AND sender.deactivated_at IS NULL AND sender.deletion_requested_at IS NULL
@@ -3889,6 +4254,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """,
                 (user["id"], with_user_id, with_user_id, user["id"], user["id"], limit),
             ).fetchall()
+            ordered_rows = list(reversed(rows))
+            msg_ids = [row["id"] for row in ordered_rows]
+            reactions_by_msg: dict[int, list[dict[str, Any]]] = {}
+            if msg_ids:
+                placeholders = ",".join("?" for _ in msg_ids)
+                reaction_rows = connection.execute(
+                    f"""
+                    SELECT message_id, user_id, emoji
+                    FROM message_reactions
+                    WHERE message_id IN ({placeholders})
+                    ORDER BY created_at ASC
+                    """,
+                    tuple(msg_ids),
+                ).fetchall()
+                grouped: dict[int, dict[str, dict[str, Any]]] = {}
+                for rr in reaction_rows:
+                    bucket = grouped.setdefault(rr["message_id"], {})
+                    entry = bucket.setdefault(rr["emoji"], {"emoji": rr["emoji"], "count": 0, "reacted_by_me": False})
+                    entry["count"] += 1
+                    if rr["user_id"] == user["id"]:
+                        entry["reacted_by_me"] = True
+                for mid, bucket in grouped.items():
+                    reactions_by_msg[mid] = list(bucket.values())
         return {
             "messages": [
                 {
@@ -3897,12 +4285,109 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "recipient_id": row["recipient_id"],
                     "body": row["body"],
                     "created_at": row["created_at"],
+                    "edited_at": row["edited_at"],
+                    "read_at": row["read_at"],
                     "media_url": f"/api/media/{row['attachment_id']}" if row["attachment_id"] else None,
                     "media_type": row["media_type"],
+                    "reply_to": (
+                        {
+                            "id": row["reply_to_id"],
+                            "sender_id": row["reply_sender_id"],
+                            "body": row["reply_body"] or "",
+                            "media_type": row["reply_media_type"],
+                        }
+                        if row["reply_to_id"] and row["reply_sender_id"] is not None
+                        else None
+                    ),
+                    "reactions": reactions_by_msg.get(row["id"], []),
                 }
-                for row in reversed(rows)
+                for row in ordered_rows
             ]
         }
+
+    @app.post("/api/messages/read")
+    def mark_messages_read(payload: MessagesReadRequest, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            updated = connection.execute(
+                """
+                UPDATE messages SET read_at = ?
+                WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL
+                """,
+                (now, payload.with_user_id, user["id"]),
+            ).rowcount
+            connection.commit()
+        return {"marked_read": updated, "read_at": now}
+
+    @app.patch("/api/messages/{message_id}")
+    def edit_message(message_id: int, payload: MessageUpdateRequest, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = connection.execute(
+                "UPDATE messages SET body = ?, edited_at = ? WHERE id = ? AND sender_id = ?",
+                (payload.body, now, message_id, user["id"]),
+            ).rowcount
+            if not updated:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+            connection.commit()
+        return {"id": message_id, "body": payload.body, "edited_at": now}
+
+    @app.put("/api/messages/{message_id}/reaction")
+    def react_to_message(message_id: int, payload: MessageReactionRequest, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            msg = connection.execute(
+                "SELECT id FROM messages WHERE id = ? AND (sender_id = ? OR recipient_id = ?)",
+                (message_id, user["id"], user["id"]),
+            ).fetchone()
+            if msg is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+            connection.execute(
+                """
+                INSERT INTO message_reactions(message_id, user_id, emoji, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(message_id, user_id) DO UPDATE SET
+                    emoji = excluded.emoji,
+                    created_at = excluded.created_at
+                """,
+                (message_id, user["id"], payload.emoji, now),
+            )
+            reaction_rows = connection.execute(
+                "SELECT user_id, emoji FROM message_reactions WHERE message_id = ? ORDER BY created_at ASC",
+                (message_id,),
+            ).fetchall()
+            connection.commit()
+        bucket: dict[str, dict[str, Any]] = {}
+        for rr in reaction_rows:
+            entry = bucket.setdefault(rr["emoji"], {"emoji": rr["emoji"], "count": 0, "reacted_by_me": False})
+            entry["count"] += 1
+            if rr["user_id"] == user["id"]:
+                entry["reacted_by_me"] = True
+        return {"message_id": message_id, "reactions": list(bucket.values())}
+
+    @app.delete("/api/messages/{message_id}/reaction")
+    def unreact_message(message_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                "DELETE FROM message_reactions WHERE message_id = ? AND user_id = ?",
+                (message_id, user["id"]),
+            )
+            reaction_rows = connection.execute(
+                "SELECT user_id, emoji FROM message_reactions WHERE message_id = ? ORDER BY created_at ASC",
+                (message_id,),
+            ).fetchall()
+            connection.commit()
+        bucket: dict[str, dict[str, Any]] = {}
+        for rr in reaction_rows:
+            entry = bucket.setdefault(rr["emoji"], {"emoji": rr["emoji"], "count": 0, "reacted_by_me": False})
+            entry["count"] += 1
+            if rr["user_id"] == user["id"]:
+                entry["reacted_by_me"] = True
+        return {"message_id": message_id, "reactions": list(bucket.values())}
 
     @app.delete("/api/messages/conversations/{other_user_id}")
     def hide_conversation_for_me(other_user_id: int, user: dict = Depends(current_user)):
@@ -4029,9 +4514,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ):
                 connection.commit()
                 raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Message rate limit reached")
+            reply_to_obj = None
+            if payload.reply_to_id is not None:
+                rm = connection.execute(
+                    """
+                    SELECT m.id, m.sender_id, m.body, ma.content_type AS media_type
+                    FROM messages m
+                    LEFT JOIN media_assets ma ON ma.id = m.media_id
+                    WHERE m.id = ?
+                      AND ((m.sender_id = ? AND m.recipient_id = ?) OR (m.sender_id = ? AND m.recipient_id = ?))
+                    """,
+                    (payload.reply_to_id, user["id"], payload.recipient_id, payload.recipient_id, user["id"]),
+                ).fetchone()
+                if rm is not None:
+                    reply_to_obj = {
+                        "id": rm["id"],
+                        "sender_id": rm["sender_id"],
+                        "body": rm["body"] or "",
+                        "media_type": rm["media_type"],
+                    }
             cursor = connection.execute(
-                "INSERT INTO messages(sender_id, recipient_id, body, created_at) VALUES (?, ?, ?, ?) RETURNING id",
-                (user["id"], payload.recipient_id, payload.body, now),
+                "INSERT INTO messages(sender_id, recipient_id, body, reply_to_id, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
+                (user["id"], payload.recipient_id, payload.body, reply_to_obj["id"] if reply_to_obj else None, now),
             )
             message = {
                 "id": cursor.fetchone()["id"],
@@ -4039,8 +4543,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "recipient_id": payload.recipient_id,
                 "body": payload.body,
                 "created_at": now,
+                "edited_at": None,
+                "read_at": None,
                 "media_url": None,
                 "media_type": None,
+                "reply_to": reply_to_obj,
+                "reactions": [],
             }
             _create_notification(connection, payload.recipient_id, user["id"], "message", now)
             connection.commit()

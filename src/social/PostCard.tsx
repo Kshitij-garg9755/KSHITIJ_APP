@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { Check, Flag, Heart, MoreHorizontal, Pencil, X } from "lucide-react";
+import { Archive, BadgeCheck, Check, Flag, Heart, MoreHorizontal, Pencil, Pin, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { CaptionText } from "@/social/CaptionText";
 import { PostActions } from "@/social/PostActions";
@@ -25,6 +25,32 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
   const [savingCaption, setSavingCaption] = useState(false);
   const [captionError, setCaptionError] = useState("");
   const [reportStatus, setReportStatus] = useState("");
+
+  async function togglePin() {
+    setMenuOpen(false);
+    const nextPinned = !localPost.pinned;
+    try {
+      const result = nextPinned
+        ? await socialApi.pinPost(localPost.id)
+        : await socialApi.unpinPost(localPost.id);
+      setLocalPost((current) => ({ ...current, pinned: result.pinned }));
+      setReportStatus(result.pinned ? "Pinned to your profile." : "Unpinned from profile.");
+    } catch (requestError) {
+      setReportStatus(requestError instanceof Error ? requestError.message : "Could not update pin.");
+    }
+    window.setTimeout(() => setReportStatus(""), 2500);
+  }
+
+  async function archiveThisPost() {
+    setMenuOpen(false);
+    try {
+      await socialApi.archivePost(localPost.id);
+      onDeleted?.();
+    } catch (requestError) {
+      setReportStatus(requestError instanceof Error ? requestError.message : "Could not archive post.");
+      window.setTimeout(() => setReportStatus(""), 2500);
+    }
+  }
 
   async function reportPost(reason: string) {
     setMenuOpen(false);
@@ -112,10 +138,18 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
           <ProfileAvatar name={post.author_name} avatarUrl={post.author_avatar_url} size="sm" ring />
         </Link>
         <div className="min-w-0 flex-1">
-          <Link to={`/profile/${encodeURIComponent(post.author_username)}`} className="truncate text-sm font-bold hover:underline">
-            {isMine ? "You" : post.author_name}
+          <Link to={`/profile/${encodeURIComponent(post.author_username)}`} className="inline-flex items-center gap-1 truncate text-sm font-bold hover:underline">
+            <span className="truncate">{isMine ? "You" : post.author_name}</span>
+            {localPost.author_is_verified && <BadgeCheck size={14} className="shrink-0 text-sky-500" aria-label="Verified" />}
           </Link>
-          <p className="mt-0.5 text-[11px] capitalize text-muted">{post.kind}</p>
+          <p className="mt-0.5 flex items-center gap-1.5 text-[11px] capitalize text-muted">
+            <span>{post.kind}</span>
+            {localPost.pinned && (
+              <span className="inline-flex items-center gap-0.5 rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-bold normal-case text-primary">
+                <Pin size={10} /> Pinned
+              </span>
+            )}
+          </p>
         </div>
         <div className="relative">
           <button
@@ -127,7 +161,7 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
             <MoreHorizontal size={21} />
           </button>
           {menuOpen && isMine && (
-            <div className="absolute right-0 top-10 z-20 w-40 rounded-2xl border border-line/[0.10] bg-surface p-1.5 shadow-xl">
+            <div className="absolute right-0 top-10 z-20 w-44 rounded-2xl border border-line/[0.10] bg-surface p-1.5 shadow-xl">
               <button
                 type="button"
                 onClick={() => {
@@ -139,6 +173,20 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
                 className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-bold hover:bg-elevated"
               >
                 <Pencil size={14} /> Edit caption
+              </button>
+              <button
+                type="button"
+                onClick={() => void togglePin()}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-bold hover:bg-elevated"
+              >
+                <Pin size={14} /> {localPost.pinned ? "Unpin post" : "Pin to profile"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void archiveThisPost()}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-bold text-amber-500 hover:bg-amber-500/10"
+              >
+                <Archive size={14} /> Archive
               </button>
             </div>
           )}

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link, useSearchParams } from "react-router-dom";
-import { ArrowLeft, ChevronRight, MessageCircle, MessagesSquare, MoreHorizontal, Paperclip, Search, Send, Trash2, X } from "lucide-react";
+import { ArrowLeft, Check, CheckCheck, ChevronRight, CornerUpLeft, MessageCircle, MessagesSquare, MoreHorizontal, Paperclip, Pencil, Search, Send, Smile, Trash2, X } from "lucide-react";
 import { useAuth } from "@/auth/useAuth";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { socialApi, type DirectMessage, type MessageUser } from "@/social/api";
@@ -30,7 +30,11 @@ export function MessengerPage() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [mobileChat, setMobileChat] = useState(false);
+  const [replyTo, setReplyTo] = useState<DirectMessage | null>(null);
+  const [editingMsg, setEditingMsg] = useState<DirectMessage | null>(null);
+  const [reactionPickerMsgId, setReactionPickerMsgId] = useState<number | null>(null);
   const messageEndRef = useRef<HTMLDivElement>(null);
+  const quickReactions = ["❤️", "😂", "😮", "😢", "🔥", "👍"];
 
   const selectedUser = users.find((item) => item.id === selectedId) ?? null;
   const filteredUsers = useMemo(
@@ -97,6 +101,9 @@ export function MessengerPage() {
     setDeleteMessageError("");
     setDeleteConversationOpen(false);
     setDeleteConversationError("");
+    setReplyTo(null);
+    setEditingMsg(null);
+    setReactionPickerMsgId(null);
     if (selectedId === null) {
       setMessages([]);
       setLoadingMessages(false);
@@ -108,14 +115,14 @@ export function MessengerPage() {
       socialApi.listMessages(selectedId)
         .then(({ messages: conversation }) => {
           if (active) {
-            setMessages((current) => {
-              const currentLastId = current[current.length - 1]?.id;
-              const conversationLastId = conversation[conversation.length - 1]?.id;
-              return current.length === conversation.length && currentLastId === conversationLastId
-                ? current
-                : conversation;
-            });
+            setMessages(conversation);
             setError("");
+            const hasUnreadIncoming = conversation.some(
+              (item) => item.sender_id === selectedId && !item.read_at,
+            );
+            if (hasUnreadIncoming && document.visibilityState === "visible") {
+              void socialApi.markMessagesRead(selectedId).catch(() => undefined);
+            }
           }
         })
         .catch((requestError: unknown) => {
@@ -163,16 +170,47 @@ export function MessengerPage() {
     setSending(true);
     setError("");
     try {
-      const { message } = attachment
-        ? await socialApi.sendMediaMessage(selectedId, attachment, draft.trim())
-        : await socialApi.sendMessage(selectedId, draft.trim());
-      setMessages((items) => [...items, message]);
-      setDraft("");
-      setAttachment(null);
+      if (editingMsg) {
+        const updated = await socialApi.editMessage(editingMsg.id, draft.trim());
+        setMessages((items) =>
+          items.map((item) =>
+            item.id === editingMsg.id
+              ? { ...item, body: updated.body, edited_at: updated.edited_at }
+              : item,
+          ),
+        );
+        setEditingMsg(null);
+        setDraft("");
+      } else {
+        const { message } = attachment
+          ? await socialApi.sendMediaMessage(selectedId, attachment, draft.trim())
+          : await socialApi.sendMessage(selectedId, draft.trim(), replyTo?.id);
+        setMessages((items) => [...items, message]);
+        setDraft("");
+        setAttachment(null);
+        setReplyTo(null);
+      }
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Message could not be sent.");
     } finally {
       setSending(false);
+    }
+  }
+
+  async function toggleReaction(message: DirectMessage, emoji: string) {
+    setReactionPickerMsgId(null);
+    const alreadySame = message.reactions?.some((r) => r.emoji === emoji && r.reacted_by_me);
+    try {
+      const result = alreadySame
+        ? await socialApi.unreactMessage(message.id)
+        : await socialApi.reactToMessage(message.id, emoji);
+      setMessages((items) =>
+        items.map((item) =>
+          item.id === message.id ? { ...item, reactions: result.reactions } : item,
+        ),
+      );
+    } catch {
+      // Ignore transient reaction error
     }
   }
 
@@ -329,21 +367,54 @@ export function MessengerPage() {
                   {messages.map((message) => {
                     const mine = message.sender_id === user?.id;
                     return (
-                      <div key={message.id} className={`mb-3 flex items-end gap-2 ${mine ? "justify-end" : "justify-start"}`}>
+                      <div key={message.id} className={`group mb-4 flex items-end gap-1.5 ${mine ? "justify-end" : "justify-start"}`}>
                         {!mine && <ProfileAvatar name={selectedUser.full_name} avatarUrl={selectedUser.avatar_url} size="sm" className="mb-1 h-7 w-7 shrink-0 text-[10px]" />}
                         {mine && (
-                          <div className="relative shrink-0">
+                          <div className="relative flex shrink-0 items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setReactionPickerMsgId((current) => current === message.id ? null : message.id)}
+                              aria-label="React to message"
+                              className="grid h-7 w-7 place-items-center rounded-full text-muted opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100 focus:opacity-100"
+                            >
+                              <Smile size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMsg(null);
+                                setReplyTo(message);
+                              }}
+                              aria-label="Reply to message"
+                              className="grid h-7 w-7 place-items-center rounded-full text-muted opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100 focus:opacity-100"
+                            >
+                              <CornerUpLeft size={15} />
+                            </button>
                             <button
                               type="button"
                               onClick={() => setOpenMessageMenu((current) => current === message.id ? null : message.id)}
                               aria-label="Message options"
                               aria-expanded={openMessageMenu === message.id}
-                              className="grid h-8 w-8 place-items-center rounded-full text-muted transition hover:bg-elevated hover:text-ink"
+                              className="grid h-7 w-7 place-items-center rounded-full text-muted transition hover:bg-elevated hover:text-ink"
                             >
-                              <MoreHorizontal size={18} />
+                              <MoreHorizontal size={16} />
                             </button>
                             {openMessageMenu === message.id && (
                               <div className="absolute right-0 top-full z-30 mt-2 w-44 overflow-hidden rounded-2xl border border-line/[0.10] bg-surface p-1.5 shadow-xl">
+                                {!message.media_url && message.body.trim() && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenMessageMenu(null);
+                                      setReplyTo(null);
+                                      setEditingMsg(message);
+                                      setDraft(message.body);
+                                    }}
+                                    className="flex h-10 w-full items-center gap-2 rounded-xl px-3 text-left text-xs font-bold transition hover:bg-elevated"
+                                  >
+                                    <Pencil size={14} /> Edit message
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -370,22 +441,84 @@ export function MessengerPage() {
                             )}
                           </div>
                         )}
-                        <div className={`max-w-[82%] whitespace-pre-wrap break-words px-4 py-3 text-sm leading-5 shadow-sm sm:max-w-[76%] ${
-                          mine
-                            ? "rounded-[20px] rounded-br-md bg-gradient-to-br from-primary to-secondary text-white shadow-[0_8px_22px_rgba(118,87,245,0.17)]"
-                            : "rounded-[20px] rounded-bl-md border border-line/[0.08] bg-surface text-ink"
-                        }`}>
-                          {message.media_url && message.media_type?.startsWith("image/") && (
-                            <img src={message.media_url} alt="Shared image" loading="lazy" className="mb-2 max-h-72 max-w-full rounded-xl object-contain" />
+                        <div className="relative max-w-[82%] sm:max-w-[74%]">
+                          {reactionPickerMsgId === message.id && (
+                            <div className={`animate-sheet-up absolute -top-11 z-30 flex items-center gap-0.5 rounded-full border border-line/[0.12] bg-surface px-2 py-1 shadow-xl ${mine ? "right-0" : "left-0"}`}>
+                              {quickReactions.map((emoji) => (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  onClick={() => void toggleReaction(message, emoji)}
+                                  className="grid h-8 w-8 place-items-center rounded-full text-base transition hover:scale-125 hover:bg-elevated"
+                                >
+                                  {emoji}
+                                </button>
+                              ))}
+                            </div>
                           )}
-                          {message.media_url && message.media_type?.startsWith("video/") && (
-                            <video src={message.media_url} controls playsInline preload="metadata" className="mb-2 max-h-72 max-w-full rounded-xl bg-black" />
-                          )}
-                          {message.body.trim() && <p>{message.body}</p>}
-                          <div className={`mt-1.5 text-right text-[10px] tabular-nums ${mine ? "text-white/70" : "text-muted"}`}>
-                            {new Date(message.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                          <div className={`whitespace-pre-wrap break-words px-4 py-2.5 text-sm leading-5 shadow-sm ${
+                            mine
+                              ? "rounded-[20px] rounded-br-md bg-gradient-to-br from-primary to-secondary text-white shadow-[0_8px_22px_rgba(118,87,245,0.17)]"
+                              : "rounded-[20px] rounded-bl-md border border-line/[0.08] bg-surface text-ink"
+                          }`}>
+                            {message.reply_to && (
+                              <div className={`mb-2 rounded-xl border-l-2 px-2.5 py-1.5 text-[11px] ${mine ? "border-white/70 bg-white/15 text-white/90" : "border-primary bg-elevated text-muted"}`}>
+                                <p className="font-bold">{message.reply_to.sender_id === user?.id ? "You" : selectedUser.full_name}</p>
+                                <p className="truncate">{message.reply_to.body || (message.reply_to.media_type?.startsWith("video/") ? "Video" : "Photo")}</p>
+                              </div>
+                            )}
+                            {message.media_url && message.media_type?.startsWith("image/") && (
+                              <img src={message.media_url} alt="Shared image" loading="lazy" className="mb-2 max-h-72 max-w-full rounded-xl object-contain" />
+                            )}
+                            {message.media_url && message.media_type?.startsWith("video/") && (
+                              <video src={message.media_url} controls playsInline preload="metadata" className="mb-2 max-h-72 max-w-full rounded-xl bg-black" />
+                            )}
+                            {message.body.trim() && <p>{message.body}</p>}
+                            <div className={`mt-1 flex items-center justify-end gap-1 text-[10px] tabular-nums ${mine ? "text-white/75" : "text-muted"}`}>
+                              {message.edited_at && <span>edited ·</span>}
+                              <span>{new Date(message.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+                              {mine && (message.read_at ? <CheckCheck size={12} aria-label="Seen" className="text-sky-200" /> : <Check size={12} aria-label="Sent" />)}
+                            </div>
                           </div>
+                          {message.reactions && message.reactions.length > 0 && (
+                            <div className={`mt-1 flex flex-wrap gap-1 ${mine ? "justify-end" : "justify-start"}`}>
+                              {message.reactions.map((r) => (
+                                <button
+                                  key={r.emoji}
+                                  type="button"
+                                  onClick={() => void toggleReaction(message, r.emoji)}
+                                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-bold shadow-sm transition ${r.reacted_by_me ? "border-primary bg-primary/15 text-primary" : "border-line/[0.12] bg-surface text-ink"}`}
+                                >
+                                  <span>{r.emoji}</span>
+                                  {r.count > 1 && <span>{r.count}</span>}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
+                        {!mine && (
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setReactionPickerMsgId((current) => current === message.id ? null : message.id)}
+                              aria-label="React to message"
+                              className="grid h-7 w-7 place-items-center rounded-full text-muted opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100 focus:opacity-100"
+                            >
+                              <Smile size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMsg(null);
+                                setReplyTo(message);
+                              }}
+                              aria-label="Reply to message"
+                              className="grid h-7 w-7 place-items-center rounded-full text-muted opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100 focus:opacity-100"
+                            >
+                              <CornerUpLeft size={15} />
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -394,6 +527,32 @@ export function MessengerPage() {
               </div>
               <footer className="border-t border-line/[0.08] bg-surface/80 p-3 backdrop-blur-xl sm:p-4 md:px-6">
                 <div className="mx-auto max-w-[760px]">
+                  {(replyTo || editingMsg) && (
+                    <div className="mb-2 flex items-center gap-2 rounded-2xl border border-primary/25 bg-primary/[0.08] px-3 py-2 text-xs">
+                      <div className="min-w-0 flex-1">
+                        <p className="font-bold text-primary">
+                          {editingMsg
+                            ? "Editing message"
+                            : `Replying to ${replyTo?.sender_id === user?.id ? "yourself" : selectedUser.full_name}`}
+                        </p>
+                        <p className="truncate text-muted">
+                          {(editingMsg ?? replyTo)?.body || "Media attachment"}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplyTo(null);
+                          setEditingMsg(null);
+                          if (editingMsg) setDraft("");
+                        }}
+                        aria-label="Cancel reply or edit"
+                        className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-muted hover:bg-elevated"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  )}
                   {attachment && attachmentPreview && (
                     <div className="mb-2 flex items-center gap-3 rounded-2xl border border-line/[0.08] bg-canvas/55 p-2.5">
                       {attachment.type.startsWith("image/") ? (

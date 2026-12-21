@@ -14,8 +14,13 @@ export type SocialPost = {
   like_count: number;
   comment_count: number;
   view_count?: number;
+  repost_count?: number;
   liked_by_me: boolean;
   saved_by_me?: boolean;
+  reposted_by_me?: boolean;
+  pinned?: boolean;
+  archived?: boolean;
+  author_is_verified?: boolean;
 };
 
 export type MessageUser = {
@@ -129,6 +134,16 @@ export type Story = {
   like_count: number;
   liked_by_me: boolean;
   comment_count: number;
+  view_count?: number;
+};
+
+export type StoryViewerEntry = {
+  id: number;
+  username: string;
+  full_name: string;
+  is_verified?: boolean;
+  avatar_url: string | null;
+  viewed_at: number;
 };
 
 export type StoryComment = {
@@ -150,14 +165,31 @@ export type SocialNotification = {
   actor: SocialUser;
 };
 
+export type MessageReaction = {
+  emoji: string;
+  count: number;
+  reacted_by_me: boolean;
+};
+
+export type MessageReplyPreview = {
+  id: number;
+  sender_id: number;
+  body: string;
+  media_type: string | null;
+};
+
 export type DirectMessage = {
   id: number;
   sender_id: number;
   recipient_id: number;
   body: string;
   created_at: number;
+  edited_at?: number | null;
+  read_at?: number | null;
   media_url: string | null;
   media_type: string | null;
+  reply_to?: MessageReplyPreview | null;
+  reactions?: MessageReaction[];
 };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -216,6 +248,21 @@ export const socialApi = {
       body: JSON.stringify({ caption }),
     }),
   listSavedPosts: () => request<{ posts: SocialPost[] }>("/posts/saved"),
+  listArchivedPosts: () => request<{ posts: SocialPost[] }>("/posts/archived"),
+  listRepostedPosts: (userId?: number) =>
+    request<{ posts: SocialPost[] }>(userId ? `/posts/reposts?user_id=${userId}` : "/posts/reposts"),
+  archivePost: (postId: number) =>
+    request<{ archived: boolean }>(`/posts/${postId}/archive`, { method: "POST" }),
+  unarchivePost: (postId: number) =>
+    request<{ archived: boolean }>(`/posts/${postId}/archive`, { method: "DELETE" }),
+  pinPost: (postId: number) =>
+    request<{ pinned: boolean }>(`/posts/${postId}/pin`, { method: "POST" }),
+  unpinPost: (postId: number) =>
+    request<{ pinned: boolean }>(`/posts/${postId}/pin`, { method: "DELETE" }),
+  repostPost: (postId: number) =>
+    request<{ reposted: boolean; repost_count: number }>(`/posts/${postId}/repost`, { method: "POST" }),
+  unrepostPost: (postId: number) =>
+    request<{ reposted: boolean; repost_count: number }>(`/posts/${postId}/repost`, { method: "DELETE" }),
   listTrendingHashtags: (limit = 10) =>
     request<{ hashtags: TrendingHashtag[] }>(`/hashtags/trending?limit=${limit}`),
   listPostLikes: (postId: number) =>
@@ -242,11 +289,33 @@ export const socialApi = {
     request<{ deleted: boolean; scope: "everyone" }>(`/messages/${messageId}`, { method: "DELETE" }),
   deleteConversationForMe: (otherUserId: number) =>
     request<{ deleted: boolean; scope: "me" }>(`/messages/conversations/${otherUserId}`, { method: "DELETE" }),
-  sendMessage: (recipientId: number, body: string) =>
+  sendMessage: (recipientId: number, body: string, replyToId?: number) =>
     request<{ message: DirectMessage }>("/messages", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ recipient_id: recipientId, body }),
+      body: JSON.stringify({ recipient_id: recipientId, body, ...(replyToId ? { reply_to_id: replyToId } : {}) }),
+    }),
+  editMessage: (messageId: number, body: string) =>
+    request<{ id: number; body: string; edited_at: number }>(`/messages/${messageId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body }),
+    }),
+  markMessagesRead: (withUserId: number) =>
+    request<{ marked_read: number; read_at: number }>("/messages/read", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ with_user_id: withUserId }),
+    }),
+  reactToMessage: (messageId: number, emoji: string) =>
+    request<{ message_id: number; reactions: MessageReaction[] }>(`/messages/${messageId}/reaction`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ emoji }),
+    }),
+  unreactMessage: (messageId: number) =>
+    request<{ message_id: number; reactions: MessageReaction[] }>(`/messages/${messageId}/reaction`, {
+      method: "DELETE",
     }),
   sendMediaMessage: (recipientId: number, file: File, body = "") => {
     const formData = new FormData();
@@ -303,6 +372,10 @@ export const socialApi = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ body }),
     }),
+  recordStoryView: (storyId: number) =>
+    request<{ view_count: number }>(`/stories/${storyId}/view`, { method: "POST" }),
+  listStoryViewers: (storyId: number) =>
+    request<{ viewers: StoryViewerEntry[] }>(`/stories/${storyId}/viewers`),
   likePost: (postId: number) =>
     request<{ liked: boolean; like_count: number }>(`/posts/${postId}/likes`, { method: "POST" }),
   unlikePost: (postId: number) =>

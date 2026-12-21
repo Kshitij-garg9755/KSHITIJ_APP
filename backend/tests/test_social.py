@@ -1272,6 +1272,68 @@ class SocialApiTests(unittest.TestCase):
         self.assertEqual(self.first.get("/api/admin/overview").json()["stats"]["total_posts"], 0)
         self.assertEqual(self.first.get("/api/admin/reports?status=open").json()["reports"], [])
 
+    def test_dm_reactions_replies_edit_seen_archive_pin_repost_and_story_views(self):
+        first = self.register(self.first, "alice@gmail.com", "Alice User")
+        second = self.register(self.second, "bob@gmail.com", "Bob User")
+        self.first.post(f"/api/users/{second['id']}/follow")
+        self.second.post(f"/api/users/{first['id']}/follow")
+
+        # Post pin, archive, unarchive, repost
+        p1 = self.first.post("/api/posts", data={"kind": "post", "caption": "Post 1"}).json()["post"]["id"]
+        p2 = self.first.post("/api/posts", data={"kind": "post", "caption": "Post 2"}).json()["post"]["id"]
+        self.assertEqual(self.first.post(f"/api/posts/{p1}/pin").status_code, 200)
+        profile_posts = self.second.get(f"/api/posts?author_id={first['id']}").json()["posts"]
+        self.assertEqual(profile_posts[0]["id"], p1)
+        self.assertTrue(profile_posts[0]["pinned"])
+
+        # Archive hides post from feed and shows in /api/posts/archived
+        self.assertEqual(self.first.post(f"/api/posts/{p2}/archive").status_code, 200)
+        self.assertEqual([p["id"] for p in self.second.get("/api/posts").json()["posts"]], [p1])
+        self.assertEqual([p["id"] for p in self.first.get("/api/posts/archived").json()["posts"]], [p2])
+        self.assertEqual(self.first.delete(f"/api/posts/{p2}/archive").status_code, 200)
+        self.assertEqual(len(self.second.get("/api/posts").json()["posts"]), 2)
+
+        # Repost
+        rp = self.second.post(f"/api/posts/{p1}/repost")
+        self.assertEqual(rp.status_code, 200)
+        self.assertEqual(rp.json(), {"reposted": True, "repost_count": 1})
+        self.assertEqual([p["id"] for p in self.second.get(f"/api/posts/reposts?user_id={second['id']}").json()["posts"]], [p1])
+        self.assertEqual(self.second.delete(f"/api/posts/{p1}/repost").json(), {"reposted": False, "repost_count": 0})
+
+        # Story views & viewer list (owner only)
+        story_id = self.first.post(
+            "/api/stories",
+            files={"file": self.png_upload()},
+        ).json()["story"]["id"]
+        sv = self.second.post(f"/api/stories/{story_id}/view")
+        self.assertEqual(sv.status_code, 200)
+        self.assertEqual(sv.json()["view_count"], 1)
+        self.assertEqual(self.second.get(f"/api/stories/{story_id}/viewers").status_code, 404)
+        viewers = self.first.get(f"/api/stories/{story_id}/viewers").json()["viewers"]
+        self.assertEqual([v["username"] for v in viewers], [second["username"]])
+
+        # DM reply, edit, reaction, seen receipts
+        m1 = self.first.post("/api/messages", json={"recipient_id": second["id"], "body": "Hey Bob!"}).json()["message"]
+        m2 = self.second.post(
+            "/api/messages",
+            json={"recipient_id": first["id"], "body": "Hey Alice!", "reply_to_id": m1["id"]},
+        ).json()["message"]
+        self.assertEqual(m2["reply_to"]["id"], m1["id"])
+
+        edited = self.first.patch(f"/api/messages/{m1['id']}", json={"body": "Hey Bob (edited)!"})
+        self.assertEqual(edited.status_code, 200)
+        reacted = self.second.put(f"/api/messages/{m1['id']}/reaction", json={"emoji": "❤️"})
+        self.assertEqual(reacted.status_code, 200)
+        self.assertEqual(reacted.json()["reactions"], [{"emoji": "❤️", "count": 1, "reacted_by_me": True}])
+
+        marked = self.second.post("/api/messages/read", json={"with_user_id": first["id"]})
+        self.assertEqual(marked.status_code, 200)
+        self.assertEqual(marked.json()["marked_read"], 1)
+        thread = self.first.get(f"/api/messages?with_user_id={second['id']}").json()["messages"]
+        self.assertIsNotNone(thread[0]["read_at"])
+        self.assertIsNotNone(thread[0]["edited_at"])
+        self.assertEqual(thread[0]["reactions"][0]["emoji"], "❤️")
+
 
 if __name__ == "__main__":
     unittest.main()

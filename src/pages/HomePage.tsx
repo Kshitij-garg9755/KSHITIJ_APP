@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { Bell, ChevronLeft, ChevronRight, Heart, MessageCircle, Plus, PlusSquare, Send, Trash2, X } from "lucide-react";
+import { BadgeCheck, Bell, ChevronLeft, ChevronRight, Eye, Heart, MessageCircle, Plus, PlusSquare, Send, Trash2, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { useAuth } from "@/auth/useAuth";
 import { Logo } from "@/components/ui/Logo";
-import { socialApi, type MessageUser, type SocialPost, type SocialUser, type Story, type StoryComment } from "@/social/api";
+import { socialApi, type MessageUser, type SocialPost, type SocialUser, type Story, type StoryComment, type StoryViewerEntry } from "@/social/api";
 import { NotesBar } from "@/social/NotesBar";
 import { PostCard } from "@/social/PostCard";
 import { formatRelativeTime } from "@/social/formatRelativeTime";
@@ -506,6 +506,8 @@ function StoryViewer({ story, stories, isOwn, onClose, onMove, onDelete, onUpdat
   const [videoProgress, setVideoProgress] = useState(0);
   const [comments, setComments] = useState<StoryComment[]>([]);
   const [showComments, setShowComments] = useState(false);
+  const [showViewers, setShowViewers] = useState(false);
+  const [viewers, setViewers] = useState<StoryViewerEntry[]>([]);
   const [commentDraft, setCommentDraft] = useState("");
   const [commentBusy, setCommentBusy] = useState(false);
   const [likeBusy, setLikeBusy] = useState(false);
@@ -519,15 +521,20 @@ function StoryViewer({ story, stories, isOwn, onClose, onMove, onDelete, onUpdat
     setRemaining(5);
   }, [story.id, isVideo]);
   useEffect(() => {
-    if (isVideo || storyPaused || showComments || commentBusy) return;
+    if (isVideo || storyPaused || showComments || showViewers || commentBusy) return;
     const timer = window.setInterval(() => setRemaining((value) => value - 1), 1000);
     return () => window.clearInterval(timer);
-  }, [story.id, isVideo, storyPaused, showComments, commentBusy]);
+  }, [story.id, isVideo, storyPaused, showComments, showViewers, commentBusy]);
   useEffect(() => {
     let active = true;
     setComments([]);
+    setViewers([]);
+    setShowViewers(false);
     setCommentError("");
     setShowComments(false);
+    if (!isOwn) {
+      void socialApi.recordStoryView(story.id).catch(() => undefined);
+    }
     socialApi.listStoryComments(story.id)
       .then(({ comments: loadedComments }) => {
         if (active) setComments(loadedComments);
@@ -538,7 +545,15 @@ function StoryViewer({ story, stories, isOwn, onClose, onMove, onDelete, onUpdat
     return () => {
       active = false;
     };
-  }, [story.id]);
+  }, [story.id, isOwn]);
+
+  function openViewers() {
+    setShowViewers(true);
+    setShowComments(false);
+    socialApi.listStoryViewers(story.id)
+      .then(({ viewers: loaded }) => setViewers(loaded))
+      .catch(() => undefined);
+  }
   useEffect(() => {
     if (remaining <= 0 && !advanced.current) {
       advanced.current = true;
@@ -600,6 +615,16 @@ function StoryViewer({ story, stories, isOwn, onClose, onMove, onDelete, onUpdat
             <span className="block truncate text-sm font-bold">{story.author_name}</span>
             <span className="mt-0.5 block text-[10px] font-medium text-white/65">{formatRelativeTime(story.created_at)}</span>
           </span>
+          {isOwn && (
+            <button
+              type="button"
+              onClick={openViewers}
+              className="inline-flex h-9 items-center gap-1 rounded-full bg-black/35 px-2.5 text-xs font-bold text-white/95 backdrop-blur-sm transition hover:bg-white/15"
+              aria-label="View story viewers"
+            >
+              <Eye size={15} /> {story.view_count ?? 0}
+            </button>
+          )}
           {isOwn && <button onClick={onDelete} className="grid h-9 w-9 place-items-center rounded-full bg-black/35 text-white/90 transition hover:bg-white/15" aria-label="Delete story"><Trash2 size={17} /></button>}
           <button onClick={onClose} className="grid h-9 w-9 place-items-center rounded-full bg-black/35 text-white/90 transition hover:bg-white/15" aria-label="Close story"><X size={19} /></button>
         </header>
@@ -623,6 +648,29 @@ function StoryViewer({ story, stories, isOwn, onClose, onMove, onDelete, onUpdat
         <button onClick={() => onMove(-1)} className="absolute bottom-1/2 left-3 z-20 grid h-10 w-10 place-items-center rounded-full bg-black/35 text-white/90 backdrop-blur-sm transition hover:bg-black/60" aria-label="Previous story"><ChevronLeft size={22} /></button>
         <button onClick={() => onMove(1)} className="absolute bottom-1/2 right-3 z-20 grid h-10 w-10 place-items-center rounded-full bg-black/35 text-white/90 backdrop-blur-sm transition hover:bg-black/60" aria-label="Next story"><ChevronRight size={22} /></button>
         {!story.media_type.startsWith("video/") && <span className="absolute bottom-3 right-4 z-20 rounded-full bg-black/35 px-2.5 py-1 text-[10px] font-semibold text-white/80 backdrop-blur-sm">{remaining}s</span>}
+        {showViewers && isOwn && (
+          <section className="absolute bottom-[142px] left-3 right-3 z-30 max-h-[42%] overflow-hidden rounded-2xl border border-white/10 bg-black/85 shadow-2xl backdrop-blur-xl" aria-label="Story viewers">
+            <header className="flex items-center justify-between border-b border-white/10 px-4 py-3">
+              <h2 className="text-sm font-bold">Viewers ({viewers.length})</h2>
+              <button onClick={() => setShowViewers(false)} className="grid h-8 w-8 place-items-center rounded-full text-white/75 hover:bg-white/10" aria-label="Close viewers"><X size={17} /></button>
+            </header>
+            <div className="max-h-52 overflow-y-auto px-3 py-2">
+              {viewers.map((viewer) => (
+                <Link key={viewer.id} to={`/profile/${encodeURIComponent(viewer.username)}`} onClick={onClose} className="flex items-center gap-2.5 rounded-xl p-2 hover:bg-white/10">
+                  <ProfileAvatar name={viewer.full_name} avatarUrl={viewer.avatar_url} size="sm" />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-1 truncate text-xs font-bold text-white">
+                      {viewer.full_name}
+                      {viewer.is_verified && <BadgeCheck size={12} className="text-sky-400" />}
+                    </span>
+                    <span className="block truncate text-[10px] text-white/60">@{viewer.username} · {formatRelativeTime(viewer.viewed_at)}</span>
+                  </span>
+                </Link>
+              ))}
+              {viewers.length === 0 && <p className="py-6 text-center text-xs text-white/60">No viewers yet.</p>}
+            </div>
+          </section>
+        )}
         {showComments && (
           <section className="absolute bottom-[142px] left-3 right-3 z-30 max-h-[38%] overflow-hidden rounded-2xl border border-white/10 bg-black/80 shadow-2xl backdrop-blur-xl" aria-label="Story comments">
             <header className="flex items-center justify-between border-b border-white/10 px-4 py-3">
