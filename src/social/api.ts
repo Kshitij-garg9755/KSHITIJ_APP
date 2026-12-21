@@ -14,6 +14,7 @@ export type SocialPost = {
   like_count: number;
   comment_count: number;
   liked_by_me: boolean;
+  saved_by_me?: boolean;
 };
 
 export type MessageUser = {
@@ -125,14 +126,17 @@ export const socialApi = {
     request<{ blocked: boolean }>(`/users/${userId}/block`, { method: "POST" }),
   unblockUser: (userId: number) =>
     request<{ blocked: boolean; changed: boolean }>(`/users/${userId}/block`, { method: "DELETE" }),
-  listPosts: (kind?: "post" | "reel", authorId?: number, postId?: number) => {
+  listPosts: (kind?: "post" | "reel", authorId?: number, postId?: number, beforeId?: number, limit?: number) => {
     const query = new URLSearchParams();
     if (kind) query.set("kind", kind);
     if (authorId) query.set("author_id", String(authorId));
     if (postId) query.set("post_id", String(postId));
+    if (beforeId) query.set("before_id", String(beforeId));
+    if (limit) query.set("limit", String(limit));
     const suffix = query.size ? `?${query.toString()}` : "";
-    return request<{ posts: SocialPost[] }>(`/posts${suffix}`);
+    return request<{ posts: SocialPost[]; has_more?: boolean }>(`/posts${suffix}`);
   },
+  listSavedPosts: () => request<{ posts: SocialPost[] }>("/posts/saved"),
   createPost: (input: { caption: string; kind: "post" | "reel"; file?: File }) => {
     const body = new FormData();
     body.set("caption", input.caption);
@@ -218,6 +222,10 @@ export const socialApi = {
     request<{ liked: boolean; like_count: number }>(`/posts/${postId}/likes`, { method: "POST" }),
   unlikePost: (postId: number) =>
     request<{ liked: boolean; like_count: number }>(`/posts/${postId}/likes`, { method: "DELETE" }),
+  savePost: (postId: number) =>
+    request<{ saved: boolean }>(`/posts/${postId}/save`, { method: "POST" }),
+  unsavePost: (postId: number) =>
+    request<{ saved: boolean }>(`/posts/${postId}/save`, { method: "DELETE" }),
   listComments: (postId: number) =>
     request<{ comments: PostComment[] }>(`/posts/${postId}/comments`),
   addComment: (postId: number, body: string) =>

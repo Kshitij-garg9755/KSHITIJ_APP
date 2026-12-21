@@ -6,6 +6,7 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 from fastapi.testclient import TestClient
@@ -1016,6 +1017,142 @@ class SocialApiTests(unittest.TestCase):
             ).status_code,
             401,
         )
+
+    def test_reel_media_supports_byte_range_streaming_and_head(self):
+        self.register(self.first, "streamer@gmail.com", "Streamer")
+        video = b"\x00\x00\x00\x18ftypisom" + b"0123456789ABCDEF" * 4
+        created = self.first.post(
+            "/api/posts",
+            data={"kind": "reel", "caption": "Range reel"},
+            files={"file": ("clip.mp4", video, "video/mp4")},
+        )
+        self.assertEqual(created.status_code, 201)
+        media_url = created.json()["post"]["media_url"]
+
+        head_res = self.first.head(media_url)
+        self.assertEqual(head_res.status_code, 200)
+        self.assertEqual(head_res.headers.get("accept-ranges"), "bytes")
+        self.assertEqual(head_res.headers.get("content-length"), str(len(video)))
+
+        partial = self.first.get(media_url, headers={"Range": "bytes=4-15"})
+        self.assertEqual(partial.status_code, 206)
+        self.assertEqual(partial.headers.get("content-range"), f"bytes 4-15/{len(video)}")
+        self.assertEqual(partial.headers.get("content-length"), "12")
+        self.assertEqual(partial.content, video[4:16])
+
+        suffix = self.first.get(media_url, headers={"Range": "bytes=-8"})
+        self.assertEqual(suffix.status_code, 206)
+        self.assertEqual(suffix.content, video[-8:])
+
+        invalid = self.first.get(media_url, headers={"Range": f"bytes={len(video) + 10}-"})
+        self.assertEqual(invalid.status_code, 416)
+        self.assertEqual(invalid.headers.get("content-range"), f"bytes */{len(video)}")
+
+    def test_s3_media_storage_uploads_streams_range_and_deletes(self):
+        stored_objects: dict[str, tuple[bytes, str]] = {}
+
+        class FakeBody:
+            def __init__(self, data: bytes):
+                self._data = data
+
+            def iter_chunks(self, chunk_size: int = 1024):
+                for offset in range(0, len(self._data), chunk_size):
+                    yield self._data[offset : offset + chunk_size]
+
+            def close(self):
+                return None
+
+        class FakeS3Client:
+            def upload_file(self, filename: str, bucket: str, key: str, ExtraArgs=None):
+                content_type = (ExtraArgs or {}).get("ContentType", "application/octet-stream")
+                stored_objects[f"{bucket}/{key}"] = (Path(filename).read_bytes(), content_type)
+
+            def head_object(self, Bucket: str, Key: str):
+                entry = stored_objects.get(f"{Bucket}/{Key}")
+                if entry is None:
+                    raise KeyError(Key)
+                return {"ContentLength": len(entry[0]), "ContentType": entry[1]}
+
+            def get_object(self, Bucket: str, Key: str, Range: str | None = None):
+                data, _ = stored_objects[f"{Bucket}/{Key}"]
+                if Range and Range.startswith("bytes="):
+                    start_s, end_s = Range[6:].split("-", 1)
+                    data = data[int(start_s) : int(end_s) + 1]
+                return {"Body": FakeBody(data)}
+
+            def delete_object(self, Bucket: str, Key: str):
+                stored_objects.pop(f"{Bucket}/{Key}", None)
+
+        s3_settings = replace(
+            self.settings,
+            s3_bucket="kshitij-media-bucket",
+            s3_access_key_id="test-access-key",
+            s3_secret_access_key="test-secret-key",
+            s3_prefix="reels",
+        )
+        fake_client = FakeS3Client()
+        with patch("app.main._s3_client", return_value=fake_client):
+            s3_app = create_app(s3_settings)
+            client = TestClient(s3_app)
+            try:
+                self.register(client, "r2user@gmail.com", "R2 User")
+                video = b"\x00\x00\x00\x18ftypisom" + b"ABCDEFGHIJ" * 3
+                created = client.post(
+                    "/api/posts",
+                    data={"kind": "reel", "caption": "S3 Reel"},
+                    files={"file": ("clip.mp4", video, "video/mp4")},
+                )
+                self.assertEqual(created.status_code, 201)
+                self.assertEqual(len(stored_objects), 1)
+                only_key = next(iter(stored_objects))
+                self.assertTrue(only_key.startswith("kshitij-media-bucket/reels/"))
+                # Local media directory should not keep the uploaded object
+                self.assertEqual(list(Path(self.media_path).glob("*.mp4")), [])
+
+                media_url = created.json()["post"]["media_url"]
+                partial = client.get(media_url, headers={"Range": "bytes=0-11"})
+                self.assertEqual(partial.status_code, 206)
+                self.assertEqual(partial.content, video[:12])
+
+                deleted = client.delete(f"/api/posts/{created.json()['post']['id']}")
+                self.assertEqual(deleted.status_code, 200)
+                self.assertEqual(stored_objects, {})
+            finally:
+                client.close()
+
+    def test_posts_can_be_saved_and_paginated(self):
+        author = self.register(self.first, "author@gmail.com", "Author User")
+        viewer = self.register(self.second, "viewer@gmail.com", "Viewer User")
+
+        created_ids = []
+        for idx in range(3):
+            res = self.first.post("/api/posts", data={"kind": "post", "caption": f"Post {idx + 1}"})
+            self.assertEqual(res.status_code, 201)
+            created_ids.append(res.json()["post"]["id"])
+
+        first_page = self.second.get("/api/posts?limit=2")
+        self.assertEqual(first_page.status_code, 200)
+        self.assertTrue(first_page.json()["has_more"])
+        self.assertEqual([item["id"] for item in first_page.json()["posts"]], [created_ids[2], created_ids[1]])
+
+        second_page = self.second.get(f"/api/posts?limit=2&before_id={created_ids[1]}")
+        self.assertEqual(second_page.status_code, 200)
+        self.assertFalse(second_page.json()["has_more"])
+        self.assertEqual([item["id"] for item in second_page.json()["posts"]], [created_ids[0]])
+
+        saved = self.second.post(f"/api/posts/{created_ids[2]}/save")
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json(), {"saved": True})
+
+        saved_list = self.second.get("/api/posts/saved")
+        self.assertEqual(saved_list.status_code, 200)
+        self.assertEqual([item["id"] for item in saved_list.json()["posts"]], [created_ids[2]])
+        self.assertTrue(saved_list.json()["posts"][0]["saved_by_me"])
+
+        unsaved = self.second.delete(f"/api/posts/{created_ids[2]}/save")
+        self.assertEqual(unsaved.status_code, 200)
+        self.assertEqual(unsaved.json(), {"saved": False})
+        self.assertEqual(self.second.get("/api/posts/saved").json()["posts"], [])
 
 
 if __name__ == "__main__":

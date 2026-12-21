@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+from functools import lru_cache
 import hashlib
 import hmac
 import json
@@ -22,7 +24,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from PIL import Image, ImageOps, UnidentifiedImageError
 from dotenv import load_dotenv
@@ -66,6 +68,12 @@ class Settings:
     brevo_api_key: str = ""
     mail_from_email: str = ""
     mail_from_name: str = "KSHITIJ"
+    s3_endpoint_url: str = ""
+    s3_bucket: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_region: str = "auto"
+    s3_prefix: str = "media"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -102,6 +110,12 @@ class Settings:
             brevo_api_key=os.getenv("BREVO_API_KEY", "").strip(),
             mail_from_email=os.getenv("MAIL_FROM_EMAIL", "").strip().lower(),
             mail_from_name=" ".join(os.getenv("MAIL_FROM_NAME", "KSHITIJ").split())[:80] or "KSHITIJ",
+            s3_endpoint_url=os.getenv("S3_ENDPOINT_URL", "").strip(),
+            s3_bucket=os.getenv("S3_BUCKET", "").strip(),
+            s3_access_key_id=os.getenv("S3_ACCESS_KEY_ID", "").strip(),
+            s3_secret_access_key=os.getenv("S3_SECRET_ACCESS_KEY", "").strip(),
+            s3_region=os.getenv("S3_REGION", "auto").strip() or "auto",
+            s3_prefix=os.getenv("S3_PREFIX", "media").strip().strip("/"),
         )
 
     def validate(self) -> None:
@@ -117,6 +131,8 @@ class Settings:
             raise RuntimeError("CORS_ORIGINS must contain explicit trusted origins")
         if not 300 <= self.jwt_ttl_seconds <= 3600:
             raise RuntimeError("JWT_TTL_SECONDS must be between 300 and 3600")
+        if self.s3_bucket and (not self.s3_access_key_id or not self.s3_secret_access_key):
+            raise RuntimeError("S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY are required when S3_BUCKET is set")
 class RegisterRequest(BaseModel):
     email: str = Field(max_length=254)
     full_name: str = Field(min_length=2, max_length=150)
@@ -485,6 +501,14 @@ def _initialize_database(database_path: str) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_post_likes_user_created
                 ON post_likes(user_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS post_saves (
+                post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (post_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_post_saves_user_created
+                ON post_saves(user_id, created_at DESC);
             CREATE TABLE IF NOT EXISTS comments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
@@ -710,6 +734,109 @@ def _media_root(settings: Settings) -> Path:
     return (Path(settings.database_path).resolve().parent / "media").resolve()
 
 
+def _s3_enabled(settings: Settings) -> bool:
+    return bool(settings.s3_bucket)
+
+
+def _s3_object_key(settings: Settings, storage_name: str) -> str:
+    prefix = settings.s3_prefix.strip("/")
+    return f"{prefix}/{storage_name}" if prefix else storage_name
+
+
+@lru_cache(maxsize=4)
+def _cached_s3_client(
+    endpoint_url: str,
+    region_name: str,
+    access_key_id: str,
+    secret_access_key: str,
+):
+    import boto3
+    from botocore.config import Config
+
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint_url or None,
+        region_name=region_name or "auto",
+        aws_access_key_id=access_key_id,
+        aws_secret_access_key=secret_access_key,
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"} if endpoint_url else {}),
+    )
+
+
+def _s3_client(settings: Settings):
+    return _cached_s3_client(
+        settings.s3_endpoint_url,
+        settings.s3_region,
+        settings.s3_access_key_id,
+        settings.s3_secret_access_key,
+    )
+
+
+def _delete_stored_media(settings: Settings, storage_name: str) -> None:
+    if _s3_enabled(settings):
+        try:
+            _s3_client(settings).delete_object(
+                Bucket=settings.s3_bucket,
+                Key=_s3_object_key(settings, storage_name),
+            )
+        except Exception:
+            LOGGER.warning("Could not delete media object from S3: %s", storage_name, exc_info=True)
+    (_media_root(settings) / storage_name).unlink(missing_ok=True)
+
+
+def _parse_byte_range(range_header: str, total_size: int) -> tuple[int, int] | None:
+    if total_size <= 0:
+        return None
+    header = range_header.strip()
+    if not header.lower().startswith("bytes="):
+        return None
+    spec = header[6:].strip()
+    if "," in spec or "-" not in spec:
+        return None
+    start_str, end_str = spec.split("-", 1)
+    start_str = start_str.strip()
+    end_str = end_str.strip()
+    try:
+        if start_str == "":
+            suffix_length = int(end_str)
+            if suffix_length <= 0:
+                return None
+            start = max(0, total_size - suffix_length)
+            return start, total_size - 1
+        start = int(start_str)
+        if start < 0 or start >= total_size:
+            return None
+        if end_str == "":
+            return start, total_size - 1
+        end = int(end_str)
+        if end < start:
+            return None
+        return start, min(end, total_size - 1)
+    except ValueError:
+        return None
+
+
+def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 256 * 1024):
+    remaining = end - start + 1
+    with path.open("rb") as handle:
+        handle.seek(start)
+        while remaining > 0:
+            chunk = handle.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+def _iter_s3_body(body, chunk_size: int = 256 * 1024):
+    try:
+        for chunk in body.iter_chunks(chunk_size=chunk_size):
+            if chunk:
+                yield chunk
+    finally:
+        body.close()
+
+
 def _detected_media_type(prefix: bytes) -> str | None:
     if prefix.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
@@ -787,7 +914,17 @@ async def _store_media(upload: UploadFile, settings: Settings) -> tuple[str, str
         if content_type.startswith("image/"):
             total_bytes = _sanitize_image(temporary_path, content_type)
 
-        os.replace(temporary_path, final_path)
+        if _s3_enabled(settings):
+            await asyncio.to_thread(
+                _s3_client(settings).upload_file,
+                str(temporary_path),
+                settings.s3_bucket,
+                _s3_object_key(settings, storage_name),
+                ExtraArgs={"ContentType": content_type},
+            )
+            temporary_path.unlink(missing_ok=True)
+        else:
+            os.replace(temporary_path, final_path)
         return media_id, storage_name, total_bytes, final_path
     finally:
         temporary_path.unlink(missing_ok=True)
@@ -1247,16 +1384,15 @@ def _cleanup_expired_stories(settings: Settings, now: int) -> None:
             ).fetchone()
             if referenced is None:
                 connection.execute("DELETE FROM media_assets WHERE id = ?", (item["media_id"],))
-                orphaned_media_paths.append(_media_root(settings) / item["storage_name"])
+                orphaned_media_paths.append(item["storage_name"])
         connection.commit()
-    for path in orphaned_media_paths:
-        path.unlink(missing_ok=True)
+    for storage_name in orphaned_media_paths:
+        _delete_stored_media(settings, storage_name)
 
 
 def _purge_expired_accounts(settings: Settings, now: int) -> None:
-    media_paths: list[Path] = []
+    media_storage_names: list[str] = []
     cutoff = now - ACCOUNT_DELETION_GRACE_SECONDS
-    media_root = _media_root(settings)
     with _database_connection(settings.database_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
         expired_users = connection.execute(
@@ -1279,11 +1415,11 @@ def _purge_expired_accounts(settings: Settings, now: int) -> None:
                 ):
                     connection.rollback()
                     raise RuntimeError("Account media path is invalid.")
-                media_paths.append(media_root / storage_name)
+                media_storage_names.append(storage_name)
             connection.execute("DELETE FROM users WHERE id = ?", (expired_user["id"],))
         connection.commit()
-    for path in media_paths:
-        path.unlink(missing_ok=True)
+    for storage_name in media_storage_names:
+        _delete_stored_media(settings, storage_name)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -1625,7 +1761,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {"avatar_url": f"/api/media/{stored_media[0]}"}
         finally:
             if stored_media and not committed:
-                stored_media[3].unlink(missing_ok=True)
+                _delete_stored_media(config, stored_media[1])
             await file.close()
 
     @app.get("/api/profiles/{username}/followers")
@@ -2089,7 +2225,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             }
         finally:
             if stored_media and not committed:
-                stored_media[3].unlink(missing_ok=True)
+                _delete_stored_media(config, stored_media[1])
             await file.close()
 
     @app.delete("/api/stories/{story_id}")
@@ -2113,7 +2249,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
             connection.execute("DELETE FROM stories WHERE id = ?", (story_id,))
             connection.execute("DELETE FROM media_assets WHERE id = ?", (story["media_id"],))
-        (_media_root(config) / story["storage_name"]).unlink(missing_ok=True)
+        _delete_stored_media(config, story["storage_name"])
         return {"deleted": True}
 
     @app.post("/api/stories/{story_id}/likes")
@@ -2192,6 +2328,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (story_id,),
             ).fetchone()["count"]
         return {"liked": False, "like_count": like_count}
+
+    @app.post("/api/posts/{post_id}/save")
+    def save_post(post_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            post = connection.execute(
+                """
+                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
+            ).fetchone()
+            if post is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            _require_profile_content(connection, post["author_id"], user["id"])
+            connection.execute(
+                "INSERT OR IGNORE INTO post_saves(post_id, user_id, created_at) VALUES (?, ?, ?)",
+                (post_id, user["id"], now),
+            )
+            connection.commit()
+        return {"saved": True}
+
+    @app.delete("/api/posts/{post_id}/save")
+    def unsave_post(post_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            post = connection.execute(
+                """
+                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
+            ).fetchone()
+            if post is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            _require_profile_content(connection, post["author_id"], user["id"])
+            connection.execute(
+                "DELETE FROM post_saves WHERE post_id = ? AND user_id = ?",
+                (post_id, user["id"]),
+            )
+            connection.commit()
+        return {"saved": False}
 
     @app.get("/api/stories/{story_id}/comments")
     def list_story_comments(
@@ -2286,6 +2466,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         kind: str | None = Query(default=None),
         author_id: int | None = Query(default=None, gt=0),
         post_id: int | None = Query(default=None, gt=0),
+        before_id: int | None = Query(default=None, gt=0),
         limit: int = Query(default=30, ge=1, le=50),
         user: dict = Depends(current_user),
     ):
@@ -2303,10 +2484,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if post_id is not None:
             filters.append("p.id = ?")
             parameters.append(post_id)
+        if before_id is not None:
+            filters.append("p.id < ?")
+            parameters.append(before_id)
         if kind is not None:
             filters.append("p.kind = ?")
             parameters.append(kind)
-        parameters.append(limit)
+        parameters.append(limit + 1)
         with _database_connection(config.database_path) as connection:
             rows = connection.execute(
                 f"""
@@ -2326,7 +2510,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        EXISTS(
                            SELECT 1 FROM post_likes pl
                            WHERE pl.post_id = p.id AND pl.user_id = ?
-                       ) AS liked_by_me
+                       ) AS liked_by_me,
+                       EXISTS(
+                           SELECT 1 FROM post_saves ps
+                           WHERE ps.post_id = p.id AND ps.user_id = ?
+                       ) AS saved_by_me
                 FROM posts p
                 JOIN users u ON u.id = p.author_id
                 LEFT JOIN media_assets ma ON ma.id = p.media_id
@@ -2334,7 +2522,72 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 WHERE {' AND '.join(filters)}
                 ORDER BY p.id DESC LIMIT ?
                 """,
-                (user["id"], *parameters),
+                (user["id"], user["id"], *parameters),
+            ).fetchall()
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        return {
+            "posts": [
+                {
+                    "id": row["id"],
+                    "author_id": row["author_id"],
+                    "author_username": row["author_username"],
+                    "author_name": row["author_name"],
+                    "author_avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "media_url": f"/api/media/{row['media_id']}" if row["media_id"] else None,
+                    "media_type": row["media_type"],
+                    "kind": row["kind"],
+                    "caption": row["caption"],
+                    "created_at": row["created_at"],
+                    "like_count": row["like_count"],
+                    "comment_count": row["comment_count"],
+                    "liked_by_me": bool(row["liked_by_me"]),
+                    "saved_by_me": bool(row["saved_by_me"]),
+                }
+                for row in rows
+            ],
+            "has_more": has_more,
+        }
+
+    @app.get("/api/posts/saved")
+    def list_saved_posts(
+        limit: int = Query(default=30, ge=1, le=50),
+        user: dict = Depends(current_user),
+    ):
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT p.id, p.author_id, u.username AS author_username,
+                       u.full_name AS author_name, p.media_id, ma.content_type AS media_type,
+                       pr.avatar_media_id, p.kind, p.caption, p.created_at,
+                       (SELECT COUNT(*) FROM post_likes pl
+                        JOIN users liker ON liker.id = pl.user_id
+                        WHERE pl.post_id = p.id
+                          AND liker.deactivated_at IS NULL
+                          AND liker.deletion_requested_at IS NULL) AS like_count,
+                       (SELECT COUNT(*) FROM comments c
+                        JOIN users commenter ON commenter.id = c.author_id
+                        WHERE c.post_id = p.id
+                          AND commenter.deactivated_at IS NULL
+                          AND commenter.deletion_requested_at IS NULL) AS comment_count,
+                       EXISTS(
+                           SELECT 1 FROM post_likes pl
+                           WHERE pl.post_id = p.id AND pl.user_id = ?
+                       ) AS liked_by_me
+                FROM post_saves ps
+                JOIN posts p ON p.id = ps.post_id
+                JOIN users u ON u.id = p.author_id
+                LEFT JOIN media_assets ma ON ma.id = p.media_id
+                LEFT JOIN profiles pr ON pr.user_id = u.id
+                WHERE ps.user_id = ?
+                  AND u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
+                  AND (p.author_id = ? OR u.is_private = 0 OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = p.author_id))
+                  AND NOT EXISTS(SELECT 1 FROM user_blocks b WHERE (b.blocker_id = ? AND b.blocked_id = p.author_id) OR (b.blocker_id = p.author_id AND b.blocked_id = ?))
+                ORDER BY ps.created_at DESC, p.id DESC
+                LIMIT ?
+                """,
+                (user["id"], user["id"], user["id"], user["id"], user["id"], user["id"], limit),
             ).fetchall()
         return {
             "posts": [
@@ -2352,6 +2605,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "like_count": row["like_count"],
                     "comment_count": row["comment_count"],
                     "liked_by_me": bool(row["liked_by_me"]),
+                    "saved_by_me": True,
                 }
                 for row in rows
             ]
@@ -2429,11 +2683,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "like_count": 0,
                     "comment_count": 0,
                     "liked_by_me": False,
+                    "saved_by_me": False,
                 }
             }
         finally:
             if stored_media and not committed:
-                stored_media[3].unlink(missing_ok=True)
+                _delete_stored_media(config, stored_media[1])
             if file is not None:
                 await file.close()
 
@@ -2470,7 +2725,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             connection.commit()
 
         if storage_name:
-            (_media_root(config) / storage_name).unlink(missing_ok=True)
+            _delete_stored_media(config, storage_name)
         return {"deleted": True}
 
     @app.post("/api/posts/{post_id}/likes")
@@ -2545,6 +2800,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (post_id,),
             ).fetchone()["count"]
         return {"liked": False, "like_count": like_count}
+
+    @app.post("/api/posts/{post_id}/save")
+    def save_post(post_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            post = connection.execute(
+                """
+                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
+            ).fetchone()
+            if post is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            _require_profile_content(connection, post["author_id"], user["id"])
+            connection.execute(
+                "INSERT OR IGNORE INTO post_saves(post_id, user_id, created_at) VALUES (?, ?, ?)",
+                (post_id, user["id"], now),
+            )
+            connection.commit()
+        return {"saved": True}
+
+    @app.delete("/api/posts/{post_id}/save")
+    def unsave_post(post_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            post = connection.execute(
+                """
+                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
+            ).fetchone()
+            if post is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            _require_profile_content(connection, post["author_id"], user["id"])
+            connection.execute(
+                "DELETE FROM post_saves WHERE post_id = ? AND user_id = ?",
+                (post_id, user["id"]),
+            )
+            connection.commit()
+        return {"saved": False}
 
     @app.get("/api/posts/{post_id}/comments")
     def list_post_comments(
@@ -2628,12 +2927,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             _send_push_notification(config, post["author_id"], user["id"], "comment", post_id)
         return {"comment": comment}
 
-    @app.get("/api/media/{media_id}")
-    def get_media(media_id: str, user: dict = Depends(current_user)):
+    @app.api_route("/api/media/{media_id}", methods=["GET", "HEAD"])
+    def get_media(media_id: str, request: Request, user: dict = Depends(current_user)):
         with _database_connection(config.database_path) as connection:
             media = connection.execute(
                 """
-                SELECT ma.storage_name, ma.content_type, ma.owner_id,
+                SELECT ma.storage_name, ma.content_type, ma.byte_size, ma.owner_id,
                        EXISTS(SELECT 1 FROM messages dm WHERE dm.media_id = ma.id) AS is_message_attachment,
                        EXISTS(SELECT 1 FROM posts post WHERE post.media_id = ma.id) AS is_post_media,
                        EXISTS(SELECT 1 FROM stories story WHERE story.media_id = ma.id) AS is_story_media,
@@ -2691,13 +2990,91 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             or Path(media["storage_name"]).name != media["storage_name"]
         ):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found")
+
+        range_header = request.headers.get("range")
+        base_headers = {
+            "Cache-Control": "private, no-store",
+            "Accept-Ranges": "bytes",
+        }
+
+        if _s3_enabled(config):
+            client = _s3_client(config)
+            object_key = _s3_object_key(config, media["storage_name"])
+            try:
+                head = client.head_object(Bucket=config.s3_bucket, Key=object_key)
+            except Exception as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found") from exc
+
+            total_size = int(head.get("ContentLength") or media["byte_size"] or 0)
+            if range_header:
+                byte_range = _parse_byte_range(range_header, total_size)
+                if byte_range is None:
+                    return Response(
+                        status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                        headers={**base_headers, "Content-Range": f"bytes */{total_size}"},
+                    )
+                start, end = byte_range
+                headers = {
+                    **base_headers,
+                    "Content-Range": f"bytes {start}-{end}/{total_size}",
+                    "Content-Length": str(end - start + 1),
+                }
+                if request.method == "HEAD":
+                    return Response(status_code=status.HTTP_206_PARTIAL_CONTENT, media_type=media["content_type"], headers=headers)
+                obj = client.get_object(Bucket=config.s3_bucket, Key=object_key, Range=f"bytes={start}-{end}")
+                return StreamingResponse(
+                    _iter_s3_body(obj["Body"]),
+                    status_code=status.HTTP_206_PARTIAL_CONTENT,
+                    media_type=media["content_type"],
+                    headers=headers,
+                )
+
+            headers = {**base_headers, "Content-Length": str(total_size)}
+            if request.method == "HEAD":
+                return Response(status_code=status.HTTP_200_OK, media_type=media["content_type"], headers=headers)
+            obj = client.get_object(Bucket=config.s3_bucket, Key=object_key)
+            return StreamingResponse(
+                _iter_s3_body(obj["Body"]),
+                status_code=status.HTTP_200_OK,
+                media_type=media["content_type"],
+                headers=headers,
+            )
+
         media_path = _media_root(config) / media["storage_name"]
         if not media_path.is_file():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found")
-        return FileResponse(
-            media_path,
+
+        total_size = media_path.stat().st_size
+        if range_header:
+            byte_range = _parse_byte_range(range_header, total_size)
+            if byte_range is None:
+                return Response(
+                    status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                    headers={**base_headers, "Content-Range": f"bytes */{total_size}"},
+                )
+            start, end = byte_range
+            headers = {
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{total_size}",
+                "Content-Length": str(end - start + 1),
+            }
+            if request.method == "HEAD":
+                return Response(status_code=status.HTTP_206_PARTIAL_CONTENT, media_type=media["content_type"], headers=headers)
+            return StreamingResponse(
+                _iter_file_range(media_path, start, end),
+                status_code=status.HTTP_206_PARTIAL_CONTENT,
+                media_type=media["content_type"],
+                headers=headers,
+            )
+
+        headers = {**base_headers, "Content-Length": str(total_size)}
+        if request.method == "HEAD":
+            return Response(status_code=status.HTTP_200_OK, media_type=media["content_type"], headers=headers)
+        return StreamingResponse(
+            _iter_file_range(media_path, 0, total_size - 1) if total_size > 0 else iter(()),
+            status_code=status.HTTP_200_OK,
             media_type=media["content_type"],
-            headers={"Cache-Control": "private, no-store"},
+            headers=headers,
         )
 
     @app.post("/api/presence/heartbeat")
@@ -2956,7 +3333,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             connection.commit()
 
         if storage_name:
-            (_media_root(config) / storage_name).unlink(missing_ok=True)
+            _delete_stored_media(config, storage_name)
         return {"deleted": True, "scope": "everyone"}
 
     @app.post("/api/messages", status_code=status.HTTP_201_CREATED)
@@ -3118,7 +3495,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             }
         finally:
             if stored_media and not committed:
-                stored_media[3].unlink(missing_ok=True)
+                _delete_stored_media(config, stored_media[1])
             await file.close()
 
     @app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)

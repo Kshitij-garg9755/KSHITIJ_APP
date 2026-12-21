@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Camera, Clapperboard, Grid2X2, Link as LinkIcon, LockKeyhole, MessageCircle, Pencil, Settings, Users, X } from "lucide-react";
+import { Bookmark, Camera, Clapperboard, Grid2X2, Link as LinkIcon, LockKeyhole, MessageCircle, Pencil, Settings, Users, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { useAuth } from "@/auth/useAuth";
 import { socialApi, type SocialPost, type SocialProfile, type SocialUser } from "@/social/api";
@@ -18,7 +18,9 @@ export function ProfilePage() {
   const username = routeUsername || user?.username || "";
   const [profile, setProfile] = useState<SocialProfile | null>(null);
   const [posts, setPosts] = useState<SocialPost[]>([]);
-  const [contentTab, setContentTab] = useState<"posts" | "reels">("posts");
+  const [savedPosts, setSavedPosts] = useState<SocialPost[]>([]);
+  const [savedLoaded, setSavedLoaded] = useState(false);
+  const [contentTab, setContentTab] = useState<"posts" | "reels" | "saved">("posts");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -45,6 +47,8 @@ export function ProfilePage() {
         if (!active) return;
         setProfile(loadedProfile);
         setPosts(profilePosts);
+        setSavedPosts([]);
+        setSavedLoaded(false);
         setEditedUsername(loadedProfile.username);
         setFullName(loadedProfile.full_name);
         setBio(loadedProfile.bio || "");
@@ -91,10 +95,27 @@ export function ProfilePage() {
   }, [avatarOpen]);
 
   const isOwnProfile = profile?.id === user?.id;
-  const visiblePosts = posts.filter((post) => post.kind === (contentTab === "posts" ? "post" : "reel"));
+  const visiblePosts =
+    contentTab === "saved"
+      ? savedPosts
+      : posts.filter((post) => post.kind === (contentTab === "posts" ? "post" : "reel"));
+
+  function openSavedTab() {
+    setContentTab("saved");
+    if (savedLoaded) return;
+    socialApi.listSavedPosts()
+      .then(({ posts: loadedSaved }) => {
+        setSavedPosts(loadedSaved);
+        setSavedLoaded(true);
+      })
+      .catch(() => {
+        // Keep existing empty/fallback UI
+      });
+  }
 
   function removeProfilePost(postId: number) {
     setPosts((current) => current.filter((post) => post.id !== postId));
+    setSavedPosts((current) => current.filter((post) => post.id !== postId));
     setProfile((current) => current ? { ...current, post_count: Math.max(0, current.post_count - 1) } : current);
   }
 
@@ -234,6 +255,9 @@ export function ProfilePage() {
       <nav className="mx-auto mt-5 flex max-w-md gap-2 rounded-2xl border border-line/[0.08] bg-surface/75 p-1.5" aria-label="Profile posts">
         <button type="button" aria-pressed={contentTab === "posts"} onClick={() => setContentTab("posts")} className={`flex h-11 flex-1 items-center justify-center gap-2 rounded-xl text-xs font-extrabold uppercase tracking-wider transition ${contentTab === "posts" ? "bg-primary/15 text-secondary shadow-inner shadow-primary/10" : "text-muted hover:bg-canvas/50 hover:text-ink"}`}><Grid2X2 size={16} /> Posts <span className="text-[10px] opacity-70">{posts.filter((post) => post.kind === "post").length}</span></button>
         <button type="button" aria-pressed={contentTab === "reels"} onClick={() => setContentTab("reels")} className={`flex h-11 flex-1 items-center justify-center gap-2 rounded-xl text-xs font-extrabold uppercase tracking-wider transition ${contentTab === "reels" ? "bg-primary/15 text-secondary shadow-inner shadow-primary/10" : "text-muted hover:bg-canvas/50 hover:text-ink"}`}><Clapperboard size={16} /> Reels <span className="text-[10px] opacity-70">{posts.filter((post) => post.kind === "reel").length}</span></button>
+        {isOwnProfile && (
+          <button type="button" aria-pressed={contentTab === "saved"} onClick={openSavedTab} className={`flex h-11 flex-1 items-center justify-center gap-2 rounded-xl text-xs font-extrabold uppercase tracking-wider transition ${contentTab === "saved" ? "bg-primary/15 text-secondary shadow-inner shadow-primary/10" : "text-muted hover:bg-canvas/50 hover:text-ink"}`}><Bookmark size={16} /> Saved</button>
+        )}
       </nav>
       {visiblePosts.length ? (
         <div className="grid grid-cols-3 gap-2 pt-3 sm:gap-3">
@@ -271,8 +295,8 @@ export function ProfilePage() {
       ) : (
         <div className="py-16 text-center">
           <span className="mx-auto grid h-16 w-16 place-items-center rounded-full border border-line/[0.12]"><Grid2X2 size={26} /></span>
-          <h2 className="mt-4 text-lg font-bold">{contentTab === "reels" ? "No reels yet" : isOwnProfile ? "Share your first post" : "No posts yet"}</h2>
-          <p className="mt-2 text-sm text-muted">{contentTab === "reels" ? "Reels shared by this user will appear here." : isOwnProfile ? "Your posts will appear here." : "This user has not shared any posts."}</p>
+          <h2 className="mt-4 text-lg font-bold">{contentTab === "saved" ? "No saved items yet" : contentTab === "reels" ? "No reels yet" : isOwnProfile ? "Share your first post" : "No posts yet"}</h2>
+          <p className="mt-2 text-sm text-muted">{contentTab === "saved" ? "Tap the bookmark icon on any post or reel to save it here." : contentTab === "reels" ? "Reels shared by this user will appear here." : isOwnProfile ? "Your posts will appear here." : "This user has not shared any posts."}</p>
           {isOwnProfile && <Link to="/create" className="mt-5 inline-flex rounded-full bg-primary px-5 py-3 text-sm font-bold text-white">{contentTab === "reels" ? "Create a reel" : "Create a post"}</Link>}
         </div>
       )}

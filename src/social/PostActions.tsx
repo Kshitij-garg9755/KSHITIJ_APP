@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { Heart, MessageCircle, Send } from "lucide-react";
+import { Bookmark, Heart, MessageCircle, Send } from "lucide-react";
 import { Link } from "react-router-dom";
 import { socialApi, type PostComment, type SocialPost } from "@/social/api";
 import { PostDeleteButton } from "@/social/PostDeleteButton";
@@ -13,19 +13,22 @@ export function PostActions({ post, dark = false, onDeleted, onShareToMessages }
 }) {
   const [liked, setLiked] = useState(post.liked_by_me);
   const [likeCount, setLikeCount] = useState(post.like_count);
+  const [saved, setSaved] = useState(Boolean(post.saved_by_me));
   const [commentCount, setCommentCount] = useState(post.comment_count);
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [comments, setComments] = useState<PostComment[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const [saveBusy, setSaveBusy] = useState(false);
   const [error, setError] = useState("");
   const [shareMessage, setShareMessage] = useState("");
 
   useEffect(() => {
     setLiked(post.liked_by_me);
     setLikeCount(post.like_count);
+    setSaved(Boolean(post.saved_by_me));
     setCommentCount(post.comment_count);
-  }, [post.id, post.liked_by_me, post.like_count, post.comment_count]);
+  }, [post.id, post.liked_by_me, post.like_count, post.saved_by_me, post.comment_count]);
 
   useEffect(() => {
     if (!commentsOpen) return;
@@ -56,6 +59,22 @@ export function PostActions({ post, dark = false, onDeleted, onShareToMessages }
       setError(requestError instanceof Error ? requestError.message : "Could not update like.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function toggleSave() {
+    if (saveBusy) return;
+    setSaveBusy(true);
+    setError("");
+    try {
+      const result = saved
+        ? await socialApi.unsavePost(post.id)
+        : await socialApi.savePost(post.id);
+      setSaved(result.saved);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not update saved state.");
+    } finally {
+      setSaveBusy(false);
     }
   }
 
@@ -111,6 +130,16 @@ export function PostActions({ post, dark = false, onDeleted, onShareToMessages }
             <MessageCircle size={21} />
           </button>
         )}
+        <button
+          type="button"
+          onClick={() => void toggleSave()}
+          disabled={saveBusy}
+          className={`ml-auto ${saved ? "text-primary" : dark ? "text-white" : "text-ink"}`}
+          aria-label={saved ? "Remove from saved" : "Save post"}
+          aria-pressed={saved}
+        >
+          <Bookmark size={22} fill={saved ? "currentColor" : "none"} />
+        </button>
         <PostDeleteButton post={post} dark={dark} onDeleted={onDeleted} />
       </div>
 

@@ -17,5 +17,15 @@ services:
         sync: false
       - key: MEDIA_STORAGE_PATH
         value: /tmp/kshitij-media
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: S3_REGION
+        value: auto
       - key: JWT_TTL_SECONDS
         value: "3600"

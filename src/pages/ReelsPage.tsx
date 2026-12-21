@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { Clapperboard, LoaderCircle, MessageCircle, RefreshCw, Volume2, VolumeX, X } from "lucide-react";
+import { Clapperboard, Heart, LoaderCircle, MessageCircle, RefreshCw, Volume2, VolumeX, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { PostActions } from "@/social/PostActions";
 import { socialApi, type MessageUser, type SocialPost } from "@/social/api";
@@ -13,6 +13,9 @@ export function ReelsPage() {
   const [error, setError] = useState("");
   const [playbackError, setPlaybackError] = useState("");
   const [playbackLoading, setPlaybackLoading] = useState(true);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [heartBurstId, setHeartBurstId] = useState<number | null>(null);
   const [shareReel, setShareReel] = useState<SocialPost | null>(null);
   const [shareUsers, setShareUsers] = useState<MessageUser[]>([]);
   const [shareRecipientId, setShareRecipientId] = useState<number | null>(null);
@@ -30,15 +33,21 @@ export function ReelsPage() {
     let active = true;
     const requestedUserId = Number(searchParams.get("userId"));
     const authorId = Number.isInteger(requestedUserId) && requestedUserId > 0 ? requestedUserId : undefined;
-    socialApi.listPosts("reel", authorId)
-      .then(async ({ posts }) => {
+    socialApi.listPosts("reel", authorId, undefined, undefined, 15)
+      .then(async ({ posts, has_more }) => {
         const requestedId = Number(requestedPost);
         if (Number.isInteger(requestedId) && requestedId > 0 && !posts.some((reel) => reel.id === requestedId)) {
           const { posts: requestedReel } = await socialApi.listPosts("reel", authorId, requestedId);
-          if (active) setReels([...posts, ...requestedReel]);
+          if (active) {
+            setReels([...posts, ...requestedReel]);
+            setHasMore(Boolean(has_more));
+          }
           return;
         }
-        if (active) setReels(posts);
+        if (active) {
+          setReels(posts);
+          setHasMore(Boolean(has_more));
+        }
       })
       .catch((requestError: unknown) => {
         if (active) setError(requestError instanceof Error ? requestError.message : "Could not load reels.");
@@ -174,6 +183,53 @@ export function ReelsPage() {
     video.load();
   }
 
+  useEffect(() => {
+    if (!hasMore || loadingMore || reels.length === 0) return;
+    if (index < reels.length - 3) return;
+    let active = true;
+    const lastId = reels[reels.length - 1]?.id;
+    if (!lastId) return;
+    const requestedUserId = Number(searchParams.get("userId"));
+    const authorId = Number.isInteger(requestedUserId) && requestedUserId > 0 ? requestedUserId : undefined;
+    setLoadingMore(true);
+    socialApi.listPosts("reel", authorId, undefined, lastId, 15)
+      .then(({ posts: moreReels, has_more }) => {
+        if (!active) return;
+        setReels((current) => {
+          const existingIds = new Set(current.map((item) => item.id));
+          return [...current, ...moreReels.filter((item) => !existingIds.has(item.id))];
+        });
+        setHasMore(Boolean(has_more));
+      })
+      .catch(() => {
+        // User can scroll again to retry
+      })
+      .finally(() => {
+        if (active) setLoadingMore(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [hasMore, index, loadingMore, reels, searchParams]);
+
+  async function handleDoubleTapReel(reel: SocialPost) {
+    setHeartBurstId(reel.id);
+    window.setTimeout(() => {
+      setHeartBurstId((current) => (current === reel.id ? null : current));
+    }, 650);
+    if (reel.liked_by_me) return;
+    try {
+      const result = await socialApi.likePost(reel.id);
+      setReels((current) =>
+        current.map((item) =>
+          item.id === reel.id ? { ...item, liked_by_me: result.liked, like_count: result.like_count } : item,
+        ),
+      );
+    } catch {
+      // Ignore transient error
+    }
+  }
+
   function removeReel(reelId: number) {
     const deletedIndex = reels.findIndex((reel) => reel.id === reelId);
     setReels((current) => current.filter((reel) => reel.id !== reelId));
@@ -233,57 +289,69 @@ export function ReelsPage() {
     <div ref={listRef} className="h-[calc(100dvh-68px)] snap-y snap-mandatory overflow-y-auto overscroll-contain bg-[#09090d] md:h-screen" aria-label="Reels feed">
       {reels.map((reel, itemIndex) => (
         <article key={reel.id} id={`reel-${reel.id}`} data-index={itemIndex} className="relative mx-auto h-[calc(100dvh-68px)] min-h-[480px] max-w-[540px] snap-start snap-always overflow-hidden bg-black text-white sm:p-2 md:h-screen md:p-4">
-          <div className="absolute inset-0 overflow-hidden bg-black sm:rounded-[26px]">
+          <div
+            onDoubleClick={() => void handleDoubleTapReel(reel)}
+            className="absolute inset-0 overflow-hidden bg-black sm:rounded-[26px]"
+          >
+          {heartBurstId === reel.id && (
+            <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center">
+              <Heart size={88} className="animate-ping text-white drop-shadow-[0_6px_24px_rgba(0,0,0,0.65)]" fill="currentColor" />
+            </div>
+          )}
           {reel.media_url && reel.media_type?.startsWith("video/") ? (
-            <video
-              ref={(video) => {
-                if (video) videosRef.current.set(reel.id, video);
-                else videosRef.current.delete(reel.id);
-              }}
-              src={reel.media_url}
-              controls
-              muted={muted || index !== itemIndex}
-              loop
-              playsInline
-              preload={itemIndex === index || itemIndex === index + 1 ? "auto" : "metadata"}
-              onPlay={(event) => {
-                const currentVideo = event.currentTarget;
-                if (reel.id !== reels[index]?.id) setIndex(itemIndex);
-                videosRef.current.forEach((otherVideo, reelId) => {
-                  if (reelId !== reel.id) {
-                    otherVideo.pause();
-                    otherVideo.muted = true;
+            Math.abs(itemIndex - index) <= 2 ? (
+              <video
+                ref={(video) => {
+                  if (video) videosRef.current.set(reel.id, video);
+                  else videosRef.current.delete(reel.id);
+                }}
+                src={reel.media_url}
+                controls
+                muted={muted || index !== itemIndex}
+                loop
+                playsInline
+                preload={itemIndex === index ? "auto" : itemIndex === index + 1 ? "metadata" : "none"}
+                onPlay={(event) => {
+                  const currentVideo = event.currentTarget;
+                  if (reel.id !== reels[index]?.id) setIndex(itemIndex);
+                  videosRef.current.forEach((otherVideo, reelId) => {
+                    if (reelId !== reel.id) {
+                      otherVideo.pause();
+                      otherVideo.muted = true;
+                    }
+                  });
+                  currentVideo.muted = muted;
+                  setPlaybackError("");
+                }}
+                onLoadStart={() => {
+                  if (reel.id === reels[index]?.id) setPlaybackLoading(true);
+                }}
+                onCanPlay={() => {
+                  if (reel.id === reels[index]?.id) {
+                    setPlaybackLoading(false);
+                    setPlaybackError("");
                   }
-                });
-                currentVideo.muted = muted;
-                setPlaybackError("");
-              }}
-              onLoadStart={() => {
-                if (reel.id === reels[index]?.id) setPlaybackLoading(true);
-              }}
-              onCanPlay={() => {
-                if (reel.id === reels[index]?.id) {
-                  setPlaybackLoading(false);
-                  setPlaybackError("");
-                }
-              }}
-              onWaiting={() => {
-                if (reel.id === reels[index]?.id) setPlaybackLoading(true);
-              }}
-              onPlaying={() => {
-                if (reel.id === reels[index]?.id) {
-                  setPlaybackLoading(false);
-                  setPlaybackError("");
-                }
-              }}
-              onError={() => {
-                if (reel.id === reels[index]?.id) {
-                  setPlaybackLoading(false);
-                  setPlaybackError("This reel could not be loaded.");
-                }
-              }}
-              className="absolute inset-0 h-full w-full object-contain sm:object-cover"
-            />
+                }}
+                onWaiting={() => {
+                  if (reel.id === reels[index]?.id) setPlaybackLoading(true);
+                }}
+                onPlaying={() => {
+                  if (reel.id === reels[index]?.id) {
+                    setPlaybackLoading(false);
+                    setPlaybackError("");
+                  }
+                }}
+                onError={() => {
+                  if (reel.id === reels[index]?.id) {
+                    setPlaybackLoading(false);
+                    setPlaybackError("This reel could not be loaded.");
+                  }
+                }}
+                className="absolute inset-0 h-full w-full object-contain sm:object-cover"
+              />
+            ) : (
+              <div className="absolute inset-0 grid place-items-center bg-black text-xs text-white/60">Scroll to load reel…</div>
+            )
           ) : (
             <div className="absolute inset-0 grid place-items-center bg-gradient-to-br from-primary/30 via-black to-secondary/20 p-8 text-center text-sm text-white/80">This reel does not have a playable video.</div>
           )}
