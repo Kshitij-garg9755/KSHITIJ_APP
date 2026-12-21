@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { Check, Heart, MoreHorizontal, Pencil, X } from "lucide-react";
+import { Check, Flag, Heart, MoreHorizontal, Pencil, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { CaptionText } from "@/social/CaptionText";
 import { PostActions } from "@/social/PostActions";
@@ -24,6 +24,22 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
   const [captionDraft, setCaptionDraft] = useState(post.caption);
   const [savingCaption, setSavingCaption] = useState(false);
   const [captionError, setCaptionError] = useState("");
+  const [reportStatus, setReportStatus] = useState("");
+
+  async function reportPost(reason: string) {
+    setMenuOpen(false);
+    try {
+      const result = await socialApi.createReport({
+        target_type: localPost.kind,
+        target_id: localPost.id,
+        reason,
+      });
+      setReportStatus(result.duplicate ? "Already reported for review." : "Thanks — report submitted for review.");
+    } catch (requestError) {
+      setReportStatus(requestError instanceof Error ? requestError.message : "Could not submit report.");
+    }
+    window.setTimeout(() => setReportStatus(""), 3000);
+  }
 
   useEffect(() => {
     setLocalPost(post);
@@ -102,18 +118,14 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
           <p className="mt-0.5 text-[11px] capitalize text-muted">{post.kind}</p>
         </div>
         <div className="relative">
-          {isMine ? (
-            <button
-              type="button"
-              onClick={() => setMenuOpen((open) => !open)}
-              className="grid h-9 w-9 place-items-center rounded-full text-muted hover:bg-elevated hover:text-ink"
-              aria-label="Post options"
-            >
-              <MoreHorizontal size={21} />
-            </button>
-          ) : (
-            <span className="grid h-9 w-9 place-items-center text-muted" aria-hidden="true"><MoreHorizontal size={21} /></span>
-          )}
+          <button
+            type="button"
+            onClick={() => setMenuOpen((open) => !open)}
+            className="grid h-9 w-9 place-items-center rounded-full text-muted hover:bg-elevated hover:text-ink"
+            aria-label="Post options"
+          >
+            <MoreHorizontal size={21} />
+          </button>
           {menuOpen && isMine && (
             <div className="absolute right-0 top-10 z-20 w-40 rounded-2xl border border-line/[0.10] bg-surface p-1.5 shadow-xl">
               <button
@@ -128,6 +140,21 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
               >
                 <Pencil size={14} /> Edit caption
               </button>
+            </div>
+          )}
+          {menuOpen && !isMine && (
+            <div className="absolute right-0 top-10 z-20 w-48 rounded-2xl border border-line/[0.10] bg-surface p-1.5 shadow-xl">
+              <p className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-muted">Report {localPost.kind}</p>
+              {["Spam", "Harassment", "Inappropriate content", "Copyright"].map((reason) => (
+                <button
+                  key={reason}
+                  type="button"
+                  onClick={() => void reportPost(reason)}
+                  className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-red-500 hover:bg-red-500/10"
+                >
+                  <Flag size={13} /> {reason}
+                </button>
+              ))}
             </div>
           )}
         </div>
@@ -213,6 +240,7 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
           <CaptionText text={localPost.caption} />
         </p>
       )}
+      {reportStatus && <p role="status" className="mx-4 mb-2 rounded-xl bg-primary/10 px-3 py-2 text-xs font-semibold text-primary">{reportStatus}</p>}
       <PostActions post={localPost} onDeleted={onDeleted} onShareToMessages={onShareToMessages} />
       <time dateTime={new Date(post.created_at * 1000).toISOString()} className="block px-4 pb-4 text-[10px] uppercase tracking-wide text-muted">
         {formatRelativeTime(post.created_at)}

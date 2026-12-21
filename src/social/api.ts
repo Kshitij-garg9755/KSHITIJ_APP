@@ -39,6 +39,7 @@ export type SocialProfile = SocialUser & {
   follower_count: number;
   following_count: number;
   is_private: boolean;
+  is_verified?: boolean;
   can_view_content: boolean;
 };
 
@@ -51,11 +52,67 @@ export type PostComment = {
   author_avatar_url?: string | null;
   body: string;
   created_at: number;
+  like_count?: number;
+  liked_by_me?: boolean;
 };
 
 export type TrendingHashtag = {
   tag: string;
   count: number;
+};
+
+export type UserNote = {
+  user_id: number;
+  username: string;
+  full_name: string;
+  is_verified?: boolean;
+  avatar_url: string | null;
+  body: string;
+  emoji: string;
+  created_at: number;
+  expires_at: number;
+};
+
+export type AdminOverview = {
+  stats: {
+    total_users: number;
+    active_24h: number;
+    total_posts: number;
+    total_reels: number;
+    total_stories: number;
+    total_comments: number;
+    total_likes: number;
+    total_messages: number;
+    open_reports: number;
+  };
+  daily_activity: { day_offset: number; posts: number; signups: number }[];
+};
+
+export type AdminUser = {
+  id: number;
+  email: string;
+  username: string;
+  full_name: string;
+  role: string;
+  is_verified: boolean;
+  is_deactivated: boolean;
+  created_at: number;
+  avatar_url: string | null;
+  post_count: number;
+  follower_count: number;
+};
+
+export type ContentReport = {
+  id: number;
+  reporter_id: number;
+  reporter_username: string;
+  target_type: "post" | "reel" | "story" | "comment" | "user";
+  target_id: number;
+  reason: string;
+  details: string;
+  status: "open" | "resolved" | "dismissed";
+  created_at: number;
+  resolved_at: number | null;
 };
 
 export type Story = {
@@ -264,6 +321,46 @@ export const socialApi = {
     }),
   deleteComment: (commentId: number) =>
     request<{ deleted: boolean }>(`/comments/${commentId}`, { method: "DELETE" }),
+  likeComment: (commentId: number) =>
+    request<{ liked: boolean; like_count: number }>(`/comments/${commentId}/likes`, { method: "POST" }),
+  unlikeComment: (commentId: number) =>
+    request<{ liked: boolean; like_count: number }>(`/comments/${commentId}/likes`, { method: "DELETE" }),
+  listNotes: () => request<{ notes: UserNote[] }>("/notes"),
+  upsertNote: (body: string, emoji = "") =>
+    request<{ note: UserNote }>("/notes", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body, emoji }),
+    }),
+  deleteNote: () => request<{ deleted: boolean }>("/notes", { method: "DELETE" }),
+  createReport: (input: {
+    target_type: "post" | "reel" | "story" | "comment" | "user";
+    target_id: number;
+    reason: string;
+    details?: string;
+  }) =>
+    request<{ report_id: number; status: string; duplicate: boolean }>("/reports", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  adminOverview: () => request<AdminOverview>("/admin/overview"),
+  adminListUsers: (q = "") =>
+    request<{ users: AdminUser[] }>(`/admin/users?q=${encodeURIComponent(q)}`),
+  adminVerifyUser: (userId: number, isVerified: boolean) =>
+    request<{ user_id: number; is_verified: boolean }>(`/admin/users/${userId}/verify`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_verified: isVerified }),
+    }),
+  adminListReports: (status: "open" | "resolved" | "dismissed" | "all" = "open") =>
+    request<{ reports: ContentReport[] }>(`/admin/reports?status=${status}`),
+  adminResolveReport: (reportId: number, status: "resolved" | "dismissed", removeContent = false) =>
+    request<{ report_id: number; status: string; content_removed: boolean }>(`/admin/reports/${reportId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status, remove_content: removeContent }),
+    }),
   deletePost: (postId: number) =>
     request<{ deleted: boolean }>(`/posts/${postId}`, { method: "DELETE" }),
   listNotifications: () =>

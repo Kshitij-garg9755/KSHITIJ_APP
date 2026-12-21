@@ -1215,6 +1215,63 @@ class SocialApiTests(unittest.TestCase):
         self.assertEqual(self.second.delete(f"/api/comments/{comment_id}").status_code, 200)
         self.assertEqual(self.first.get(f"/api/posts/{post_id}/comments").json()["comments"], [])
 
+    def test_notes_comment_likes_reports_and_real_admin_console(self):
+        first_user = self.register(self.first, "firstnote@gmail.com", "First Note")
+        second_user = self.register(self.second, "secondnote@gmail.com", "Second Note")
+        # Promote first user to admin directly in test DB
+        with closing(sqlite3.connect(self.database_path)) as conn:
+            conn.execute("UPDATE users SET role = 'admin' WHERE id = ?", (first_user["id"],))
+            conn.commit()
+
+        # Follow so notes are visible
+        self.first.post(f"/api/users/{second_user['id']}/follow")
+        self.second.post(f"/api/users/{first_user['id']}/follow")
+
+        # Notes create / list / delete
+        saved_note = self.first.put("/api/notes", json={"body": "Building Kshitij!", "emoji": "🚀"})
+        self.assertEqual(saved_note.status_code, 200)
+        notes_list = self.second.get("/api/notes")
+        self.assertEqual(notes_list.status_code, 200)
+        self.assertEqual(notes_list.json()["notes"][0]["body"], "Building Kshitij!")
+        self.assertEqual(self.first.delete("/api/notes").status_code, 200)
+        self.assertEqual(self.second.get("/api/notes").json()["notes"], [])
+
+        # Comment likes
+        post_id = self.first.post("/api/posts", data={"kind": "post", "caption": "Check comments"}).json()["post"]["id"]
+        comment_id = self.second.post(f"/api/posts/{post_id}/comments", json={"body": "Nice!"}).json()["comment"]["id"]
+        liked = self.first.post(f"/api/comments/{comment_id}/likes")
+        self.assertEqual(liked.status_code, 200)
+        self.assertEqual(liked.json(), {"liked": True, "like_count": 1})
+        comments = self.first.get(f"/api/posts/{post_id}/comments").json()["comments"]
+        self.assertTrue(comments[0]["liked_by_me"])
+        self.assertEqual(comments[0]["like_count"], 1)
+        unliked = self.first.delete(f"/api/comments/{comment_id}/likes")
+        self.assertEqual(unliked.json(), {"liked": False, "like_count": 0})
+
+        # Reporting + non-admin blocked from admin endpoints
+        report = self.second.post("/api/reports", json={"target_type": "post", "target_id": post_id, "reason": "Spam"})
+        self.assertEqual(report.status_code, 201)
+        report_id = report.json()["report_id"]
+        dup = self.second.post("/api/reports", json={"target_type": "post", "target_id": post_id, "reason": "Spam"})
+        self.assertTrue(dup.json()["duplicate"])
+        self.assertEqual(self.second.get("/api/admin/overview").status_code, 403)
+
+        # Real admin overview, verify badge, and report resolution removing post
+        overview = self.first.get("/api/admin/overview")
+        self.assertEqual(overview.status_code, 200)
+        self.assertEqual(overview.json()["stats"]["open_reports"], 1)
+        self.assertEqual(overview.json()["stats"]["total_posts"], 1)
+
+        verified = self.first.patch(f"/api/admin/users/{second_user['id']}/verify", json={"is_verified": True})
+        self.assertEqual(verified.status_code, 200)
+        self.assertTrue(self.first.get(f"/api/profiles/{second_user['username']}").json()["profile"]["is_verified"])
+
+        resolved = self.first.patch(f"/api/admin/reports/{report_id}", json={"status": "resolved", "remove_content": True})
+        self.assertEqual(resolved.status_code, 200)
+        self.assertTrue(resolved.json()["content_removed"])
+        self.assertEqual(self.first.get("/api/admin/overview").json()["stats"]["total_posts"], 0)
+        self.assertEqual(self.first.get("/api/admin/reports?status=open").json()["reports"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

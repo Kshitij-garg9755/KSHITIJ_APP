@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { Trash2, X } from "lucide-react";
+import { Heart, Trash2, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { useAuth } from "@/auth/useAuth";
 import { CaptionText } from "@/social/CaptionText";
@@ -96,6 +96,38 @@ export function CommentsSheet({
     }
   }
 
+  async function toggleCommentLike(comment: PostComment) {
+    const nextLiked = !comment.liked_by_me;
+    const prevCount = comment.like_count ?? 0;
+    setComments((items) =>
+      items.map((item) =>
+        item.id === comment.id
+          ? { ...item, liked_by_me: nextLiked, like_count: Math.max(0, prevCount + (nextLiked ? 1 : -1)) }
+          : item,
+      ),
+    );
+    try {
+      const result = nextLiked
+        ? await socialApi.likeComment(comment.id)
+        : await socialApi.unlikeComment(comment.id);
+      setComments((items) =>
+        items.map((item) =>
+          item.id === comment.id
+            ? { ...item, liked_by_me: result.liked, like_count: result.like_count }
+            : item,
+        ),
+      );
+    } catch {
+      setComments((items) =>
+        items.map((item) =>
+          item.id === comment.id
+            ? { ...item, liked_by_me: !nextLiked, like_count: prevCount }
+            : item,
+        ),
+      );
+    }
+  }
+
   function appendEmoji(emoji: string) {
     setDraft((current) => `${current}${emoji}`);
     inputRef.current?.focus();
@@ -153,19 +185,36 @@ export function CommentsSheet({
                       </Link>
                       <CaptionText text={comment.body} />
                     </p>
-                    <p className="mt-0.5 text-[11px] text-muted">{formatRelativeTime(comment.created_at)}</p>
+                    <p className="mt-0.5 flex items-center gap-3 text-[11px] text-muted">
+                      <span>{formatRelativeTime(comment.created_at)}</span>
+                      {(comment.like_count ?? 0) > 0 && (
+                        <span className="font-semibold">
+                          {comment.like_count} {comment.like_count === 1 ? "like" : "likes"}
+                        </span>
+                      )}
+                    </p>
                   </div>
-                  {canDelete && (
+                  <div className="flex shrink-0 items-center gap-0.5">
                     <button
                       type="button"
-                      onClick={() => void removeComment(comment.id)}
-                      disabled={deletingId === comment.id}
-                      aria-label="Delete comment"
-                      className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-muted opacity-70 transition hover:bg-red-500/10 hover:text-red-500 hover:opacity-100 disabled:opacity-40"
+                      onClick={() => void toggleCommentLike(comment)}
+                      aria-label={comment.liked_by_me ? "Unlike comment" : "Like comment"}
+                      className={`grid h-7 w-7 place-items-center rounded-full transition active:scale-90 ${comment.liked_by_me ? "text-rose-500" : "text-muted hover:text-ink"}`}
                     >
-                      <Trash2 size={13} />
+                      <Heart size={13} fill={comment.liked_by_me ? "currentColor" : "none"} />
                     </button>
-                  )}
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={() => void removeComment(comment.id)}
+                        disabled={deletingId === comment.id}
+                        aria-label="Delete comment"
+                        className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-muted opacity-70 transition hover:bg-red-500/10 hover:text-red-500 hover:opacity-100 disabled:opacity-40"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })}

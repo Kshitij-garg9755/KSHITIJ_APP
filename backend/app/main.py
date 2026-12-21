@@ -283,6 +283,51 @@ class PostCaptionUpdate(BaseModel):
     caption: str = Field(default="", max_length=2200)
 
 
+class NoteUpsertRequest(BaseModel):
+    body: str = Field(min_length=1, max_length=60)
+    emoji: str = Field(default="", max_length=8)
+
+    @field_validator("body")
+    @classmethod
+    def validate_note_body(cls, value: str) -> str:
+        normalized = " ".join(value.split())
+        if not normalized:
+            raise ValueError("Note cannot be empty")
+        return normalized
+
+
+class ReportCreateRequest(BaseModel):
+    target_type: str = Field(max_length=20)
+    target_id: int = Field(gt=0)
+    reason: str = Field(min_length=2, max_length=80)
+    details: str = Field(default="", max_length=500)
+
+    @field_validator("target_type")
+    @classmethod
+    def validate_target_type(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"post", "reel", "story", "comment", "user"}:
+            raise ValueError("Invalid report target")
+        return normalized
+
+
+class ReportResolveRequest(BaseModel):
+    status: str = Field(max_length=20)
+    remove_content: bool = False
+
+    @field_validator("status")
+    @classmethod
+    def validate_status(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"resolved", "dismissed"}:
+            raise ValueError("Status must be resolved or dismissed")
+        return normalized
+
+
+class AdminVerifyRequest(BaseModel):
+    is_verified: bool
+
+
 class _PostgresConnection:
     def __init__(self, database_url: str):
         self._connection = psycopg.connect(
@@ -530,6 +575,37 @@ def _initialize_database(database_path: str) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_comments_post_id
                 ON comments(post_id, id DESC);
+            CREATE TABLE IF NOT EXISTS comment_likes (
+                comment_id INTEGER NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (comment_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_comment_likes_user
+                ON comment_likes(user_id);
+            CREATE TABLE IF NOT EXISTS user_notes (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 60),
+                emoji TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_notes_expires
+                ON user_notes(expires_at);
+            CREATE TABLE IF NOT EXISTS content_reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                reporter_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                target_type TEXT NOT NULL CHECK (target_type IN ('post', 'reel', 'story', 'comment', 'user')),
+                target_id INTEGER NOT NULL,
+                reason TEXT NOT NULL CHECK (length(reason) BETWEEN 2 AND 80),
+                details TEXT NOT NULL DEFAULT '' CHECK (length(details) <= 500),
+                status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'dismissed')),
+                created_at INTEGER NOT NULL,
+                resolved_at INTEGER,
+                resolved_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_content_reports_status_created
+                ON content_reports(status, created_at DESC);
             CREATE TABLE IF NOT EXISTS notifications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -686,6 +762,9 @@ def _initialize_database(database_path: str) -> None:
             connection.execute(
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_private INTEGER NOT NULL DEFAULT 0"
             )
+            connection.execute(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_verified INTEGER NOT NULL DEFAULT 0"
+            )
         else:
             if "deactivated_at" not in user_columns:
                 connection.execute("ALTER TABLE users ADD COLUMN deactivated_at INTEGER")
@@ -698,6 +777,10 @@ def _initialize_database(database_path: str) -> None:
             if "is_private" not in user_columns:
                 connection.execute(
                     "ALTER TABLE users ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0"
+                )
+            if "is_verified" not in user_columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN is_verified INTEGER NOT NULL DEFAULT 0"
                 )
         connection.execute(
             """
@@ -1095,7 +1178,7 @@ def _profile_data(connection: sqlite3.Connection, profile_user_id: int, viewer_i
     profile = _require_visible_profile(connection, profile_user_id, viewer_id)
     row = connection.execute(
         """
-        SELECT u.id, u.username, u.full_name, u.is_private, p.bio, p.website, p.avatar_media_id,
+        SELECT u.id, u.username, u.full_name, u.is_private, u.is_verified, p.bio, p.website, p.avatar_media_id,
                (SELECT COUNT(*) FROM posts p JOIN users author ON author.id = p.author_id
                 WHERE p.author_id = u.id
                   AND author.deactivated_at IS NULL AND author.deletion_requested_at IS NULL) AS post_count,
@@ -1133,6 +1216,7 @@ def _profile_data(connection: sqlite3.Connection, profile_user_id: int, viewer_i
     result = dict(row)
     result["avatar_url"] = f"/api/media/{result.pop('avatar_media_id')}" if result.get("avatar_media_id") else None
     result["is_private"] = bool(result["is_private"])
+    result["is_verified"] = bool(result.get("is_verified", 0))
     result["can_view_content"] = _can_view_profile_content(connection, profile_user_id, viewer_id)
     result["is_following"] = bool(result["is_following"])
     result["follow_requested"] = bool(result["follow_requested"])
@@ -2341,50 +2425,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()["count"]
         return {"liked": False, "like_count": like_count}
 
-    @app.post("/api/posts/{post_id}/save")
-    def save_post(post_id: int, user: dict = Depends(current_user)):
-        now = int(time.time())
-        with _database_connection(config.database_path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            post = connection.execute(
-                """
-                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
-                WHERE p.id = ? AND owner.deactivated_at IS NULL
-                  AND owner.deletion_requested_at IS NULL
-                """,
-                (post_id,),
-            ).fetchone()
-            if post is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
-            _require_profile_content(connection, post["author_id"], user["id"])
-            connection.execute(
-                "INSERT OR IGNORE INTO post_saves(post_id, user_id, created_at) VALUES (?, ?, ?)",
-                (post_id, user["id"], now),
-            )
-            connection.commit()
-        return {"saved": True}
-
-    @app.delete("/api/posts/{post_id}/save")
-    def unsave_post(post_id: int, user: dict = Depends(current_user)):
-        with _database_connection(config.database_path) as connection:
-            post = connection.execute(
-                """
-                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
-                WHERE p.id = ? AND owner.deactivated_at IS NULL
-                  AND owner.deletion_requested_at IS NULL
-                """,
-                (post_id,),
-            ).fetchone()
-            if post is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
-            _require_profile_content(connection, post["author_id"], user["id"])
-            connection.execute(
-                "DELETE FROM post_saves WHERE post_id = ? AND user_id = ?",
-                (post_id, user["id"]),
-            )
-            connection.commit()
-        return {"saved": False}
-
     @app.get("/api/stories/{story_id}/comments")
     def list_story_comments(
         story_id: int,
@@ -3036,7 +3076,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rows = connection.execute(
                 """
                 SELECT c.id, c.post_id, c.author_id, u.username AS author_username,
-                       u.full_name AS author_name, pr.avatar_media_id, c.body, c.created_at
+                       u.full_name AS author_name, pr.avatar_media_id, c.body, c.created_at,
+                       (SELECT COUNT(*) FROM comment_likes cl
+                        JOIN users liker ON liker.id = cl.user_id
+                        WHERE cl.comment_id = c.id
+                          AND liker.deactivated_at IS NULL
+                          AND liker.deletion_requested_at IS NULL) AS like_count,
+                       EXISTS(
+                           SELECT 1 FROM comment_likes cl
+                           WHERE cl.comment_id = c.id AND cl.user_id = ?
+                       ) AS liked_by_me
                 FROM comments c
                 JOIN users u ON u.id = c.author_id
                 LEFT JOIN profiles pr ON pr.user_id = u.id
@@ -3050,7 +3099,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                   )
                 ORDER BY c.id DESC LIMIT ?
                 """,
-                (post_id, user["id"], user["id"], limit),
+                (user["id"], post_id, user["id"], user["id"], limit),
             ).fetchall()
         return {
             "comments": [
@@ -3063,6 +3112,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "author_avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
                     "body": row["body"],
                     "created_at": row["created_at"],
+                    "like_count": row["like_count"],
+                    "liked_by_me": bool(row["liked_by_me"]),
                 }
                 for row in reversed(rows)
             ]
@@ -3115,11 +3166,404 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
                 "body": payload.body,
                 "created_at": now,
+                "like_count": 0,
+                "liked_by_me": False,
             }
             connection.commit()
         if should_notify:
             _send_push_notification(config, post["author_id"], user["id"], "comment", post_id)
         return {"comment": comment}
+
+    @app.post("/api/comments/{comment_id}/likes")
+    def like_comment(comment_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT c.id, p.author_id AS post_author_id
+                FROM comments c
+                JOIN posts p ON p.id = c.post_id
+                JOIN users owner ON owner.id = p.author_id
+                WHERE c.id = ? AND owner.deactivated_at IS NULL AND owner.deletion_requested_at IS NULL
+                """,
+                (comment_id,),
+            ).fetchone()
+            if row is None or not _can_view_profile_content(connection, row["post_author_id"], user["id"]):
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Comment not found")
+            connection.execute(
+                "INSERT OR IGNORE INTO comment_likes(comment_id, user_id, created_at) VALUES (?, ?, ?)",
+                (comment_id, user["id"], now),
+            )
+            like_count = connection.execute(
+                "SELECT COUNT(*) AS count FROM comment_likes WHERE comment_id = ?",
+                (comment_id,),
+            ).fetchone()["count"]
+            connection.commit()
+        return {"liked": True, "like_count": like_count}
+
+    @app.delete("/api/comments/{comment_id}/likes")
+    def unlike_comment(comment_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                "DELETE FROM comment_likes WHERE comment_id = ? AND user_id = ?",
+                (comment_id, user["id"]),
+            )
+            like_count = connection.execute(
+                "SELECT COUNT(*) AS count FROM comment_likes WHERE comment_id = ?",
+                (comment_id,),
+            ).fetchone()["count"]
+            connection.commit()
+        return {"liked": False, "like_count": like_count}
+
+    @app.get("/api/notes")
+    def list_notes(user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT n.user_id, n.body, n.emoji, n.created_at, n.expires_at,
+                       u.username, u.full_name, u.is_verified, pr.avatar_media_id
+                FROM user_notes n
+                JOIN users u ON u.id = n.user_id
+                LEFT JOIN profiles pr ON pr.user_id = u.id
+                WHERE n.expires_at > ?
+                  AND u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
+                  AND (
+                      n.user_id = ?
+                      OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = n.user_id)
+                  )
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = u.id AND b.blocked_id = ?)
+                         OR (b.blocker_id = ? AND b.blocked_id = u.id)
+                  )
+                ORDER BY (CASE WHEN n.user_id = ? THEN 0 ELSE 1 END), n.created_at DESC
+                LIMIT 50
+                """,
+                (now, user["id"], user["id"], user["id"], user["id"], user["id"]),
+            ).fetchall()
+        return {
+            "notes": [
+                {
+                    "user_id": row["user_id"],
+                    "username": row["username"],
+                    "full_name": row["full_name"],
+                    "is_verified": bool(row["is_verified"]),
+                    "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "body": row["body"],
+                    "emoji": row["emoji"],
+                    "created_at": row["created_at"],
+                    "expires_at": row["expires_at"],
+                }
+                for row in rows
+            ]
+        }
+
+    @app.put("/api/notes")
+    def upsert_note(payload: NoteUpsertRequest, user: dict = Depends(current_user)):
+        now = int(time.time())
+        expires_at = now + 24 * 60 * 60
+        emoji = payload.emoji.strip()
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                INSERT INTO user_notes(user_id, body, emoji, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    body = excluded.body,
+                    emoji = excluded.emoji,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at
+                """,
+                (user["id"], payload.body, emoji, now, expires_at),
+            )
+            profile = connection.execute(
+                "SELECT avatar_media_id FROM profiles WHERE user_id = ?", (user["id"],)
+            ).fetchone()
+            connection.commit()
+        return {
+            "note": {
+                "user_id": user["id"],
+                "username": user["username"],
+                "full_name": user["full_name"],
+                "is_verified": bool(user.get("is_verified", False)),
+                "avatar_url": (
+                    f"/api/media/{profile['avatar_media_id']}"
+                    if profile and profile["avatar_media_id"]
+                    else None
+                ),
+                "body": payload.body,
+                "emoji": emoji,
+                "created_at": now,
+                "expires_at": expires_at,
+            }
+        }
+
+    @app.delete("/api/notes")
+    def delete_note(user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute("DELETE FROM user_notes WHERE user_id = ?", (user["id"],))
+            connection.commit()
+        return {"deleted": True}
+
+    @app.post("/api/reports", status_code=status.HTTP_201_CREATED)
+    def create_report(payload: ReportCreateRequest, user: dict = Depends(current_user)):
+        now = int(time.time())
+        reason = payload.reason.strip()
+        details = payload.details.strip()
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            allowed = _allow_rate(
+                connection, config.auth_hash_secret, "report-create-user", str(user["id"]), now, 20, 3600
+            )
+            if not allowed:
+                connection.commit()
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many reports submitted")
+            existing = connection.execute(
+                """
+                SELECT id FROM content_reports
+                WHERE reporter_id = ? AND target_type = ? AND target_id = ? AND status = 'open'
+                """,
+                (user["id"], payload.target_type, payload.target_id),
+            ).fetchone()
+            if existing is not None:
+                connection.commit()
+                return {"report_id": existing["id"], "status": "open", "duplicate": True}
+            cursor = connection.execute(
+                """
+                INSERT INTO content_reports(reporter_id, target_type, target_id, reason, details, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'open', ?)
+                RETURNING id
+                """,
+                (user["id"], payload.target_type, payload.target_id, reason, details, now),
+            )
+            report_id = cursor.fetchone()["id"]
+            connection.commit()
+        return {"report_id": report_id, "status": "open", "duplicate": False}
+
+    def require_admin(user: dict = Depends(current_user)) -> dict:
+        if user.get("role") != "admin":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
+        return user
+
+    @app.get("/api/admin/overview")
+    def admin_overview(_admin: dict = Depends(require_admin)):
+        now = int(time.time())
+        day_ago = now - 86_400
+        with _database_connection(config.database_path) as connection:
+            total_users = connection.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+            active_24h = connection.execute(
+                "SELECT COUNT(*) AS c FROM user_presence WHERE last_seen_at >= ?", (day_ago,)
+            ).fetchone()["c"]
+            total_posts = connection.execute(
+                "SELECT COUNT(*) AS c FROM posts WHERE kind = 'post'"
+            ).fetchone()["c"]
+            total_reels = connection.execute(
+                "SELECT COUNT(*) AS c FROM posts WHERE kind = 'reel'"
+            ).fetchone()["c"]
+            total_stories = connection.execute("SELECT COUNT(*) AS c FROM stories").fetchone()["c"]
+            total_comments = connection.execute("SELECT COUNT(*) AS c FROM comments").fetchone()["c"]
+            total_likes = connection.execute("SELECT COUNT(*) AS c FROM post_likes").fetchone()["c"]
+            total_messages = connection.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
+            open_reports = connection.execute(
+                "SELECT COUNT(*) AS c FROM content_reports WHERE status = 'open'"
+            ).fetchone()["c"]
+            daily_activity: list[dict[str, Any]] = []
+            for days_back in range(6, -1, -1):
+                bucket_end = now - days_back * 86_400
+                bucket_start = bucket_end - 86_400
+                posts_in_day = connection.execute(
+                    "SELECT COUNT(*) AS c FROM posts WHERE created_at >= ? AND created_at < ?",
+                    (bucket_start, bucket_end),
+                ).fetchone()["c"]
+                users_in_day = connection.execute(
+                    "SELECT COUNT(*) AS c FROM users WHERE created_at >= ? AND created_at < ?",
+                    (bucket_start, bucket_end),
+                ).fetchone()["c"]
+                daily_activity.append(
+                    {
+                        "day_offset": days_back,
+                        "posts": posts_in_day,
+                        "signups": users_in_day,
+                    }
+                )
+        return {
+            "stats": {
+                "total_users": total_users,
+                "active_24h": active_24h,
+                "total_posts": total_posts,
+                "total_reels": total_reels,
+                "total_stories": total_stories,
+                "total_comments": total_comments,
+                "total_likes": total_likes,
+                "total_messages": total_messages,
+                "open_reports": open_reports,
+            },
+            "daily_activity": daily_activity,
+        }
+
+    @app.get("/api/admin/users")
+    def admin_list_users(
+        q: str = Query(default="", max_length=100),
+        limit: int = Query(default=50, ge=1, le=100),
+        _admin: dict = Depends(require_admin),
+    ):
+        term = q.strip()
+        with _database_connection(config.database_path) as connection:
+            if term:
+                rows = connection.execute(
+                    """
+                    SELECT u.id, u.email, u.username, u.full_name, u.role, u.is_verified,
+                           u.created_at, u.deactivated_at, pr.avatar_media_id,
+                           (SELECT COUNT(*) FROM posts p WHERE p.author_id = u.id) AS post_count,
+                           (SELECT COUNT(*) FROM follows f WHERE f.followed_id = u.id) AS follower_count
+                    FROM users u
+                    LEFT JOIN profiles pr ON pr.user_id = u.id
+                    WHERE LOWER(u.username) LIKE LOWER(?) OR LOWER(u.full_name) LIKE LOWER(?) OR LOWER(u.email) LIKE LOWER(?)
+                    ORDER BY u.id DESC
+                    LIMIT ?
+                    """,
+                    (f"%{term}%", f"%{term}%", f"%{term}%", limit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT u.id, u.email, u.username, u.full_name, u.role, u.is_verified,
+                           u.created_at, u.deactivated_at, pr.avatar_media_id,
+                           (SELECT COUNT(*) FROM posts p WHERE p.author_id = u.id) AS post_count,
+                           (SELECT COUNT(*) FROM follows f WHERE f.followed_id = u.id) AS follower_count
+                    FROM users u
+                    LEFT JOIN profiles pr ON pr.user_id = u.id
+                    ORDER BY u.id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        return {
+            "users": [
+                {
+                    "id": row["id"],
+                    "email": row["email"],
+                    "username": row["username"],
+                    "full_name": row["full_name"],
+                    "role": row["role"],
+                    "is_verified": bool(row["is_verified"]),
+                    "is_deactivated": row["deactivated_at"] is not None,
+                    "created_at": row["created_at"],
+                    "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "post_count": row["post_count"],
+                    "follower_count": row["follower_count"],
+                }
+                for row in rows
+            ]
+        }
+
+    @app.patch("/api/admin/users/{target_user_id}/verify")
+    def admin_verify_user(
+        target_user_id: int,
+        payload: AdminVerifyRequest,
+        _admin: dict = Depends(require_admin),
+    ):
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = connection.execute(
+                "UPDATE users SET is_verified = ? WHERE id = ?",
+                (1 if payload.is_verified else 0, target_user_id),
+            ).rowcount
+            if not updated:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+            connection.commit()
+        return {"user_id": target_user_id, "is_verified": payload.is_verified}
+
+    @app.get("/api/admin/reports")
+    def admin_list_reports(
+        status_filter: str = Query(default="open", alias="status"),
+        _admin: dict = Depends(require_admin),
+    ):
+        if status_filter not in {"open", "resolved", "dismissed", "all"}:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid report status")
+        with _database_connection(config.database_path) as connection:
+            if status_filter == "all":
+                rows = connection.execute(
+                    """
+                    SELECT r.id, r.reporter_id, u.username AS reporter_username, r.target_type,
+                           r.target_id, r.reason, r.details, r.status, r.created_at, r.resolved_at
+                    FROM content_reports r
+                    JOIN users u ON u.id = r.reporter_id
+                    ORDER BY r.created_at DESC
+                    LIMIT 100
+                    """
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT r.id, r.reporter_id, u.username AS reporter_username, r.target_type,
+                           r.target_id, r.reason, r.details, r.status, r.created_at, r.resolved_at
+                    FROM content_reports r
+                    JOIN users u ON u.id = r.reporter_id
+                    WHERE r.status = ?
+                    ORDER BY r.created_at DESC
+                    LIMIT 100
+                    """,
+                    (status_filter,),
+                ).fetchall()
+        return {"reports": [dict(row) for row in rows]}
+
+    @app.patch("/api/admin/reports/{report_id}")
+    def admin_resolve_report(
+        report_id: int,
+        payload: ReportResolveRequest,
+        admin: dict = Depends(require_admin),
+    ):
+        now = int(time.time())
+        storage_to_delete: str | None = None
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            report = connection.execute(
+                "SELECT id, target_type, target_id FROM content_reports WHERE id = ?",
+                (report_id,),
+            ).fetchone()
+            if report is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
+            if payload.remove_content and report["target_type"] in {"post", "reel"}:
+                post = connection.execute(
+                    "SELECT media_id FROM posts WHERE id = ?", (report["target_id"],)
+                ).fetchone()
+                connection.execute("DELETE FROM posts WHERE id = ?", (report["target_id"],))
+                if post and post["media_id"]:
+                    media = connection.execute(
+                        """
+                        SELECT storage_name FROM media_assets ma
+                        WHERE ma.id = ?
+                          AND NOT EXISTS (SELECT 1 FROM posts WHERE media_id = ma.id)
+                          AND NOT EXISTS (SELECT 1 FROM stories WHERE media_id = ma.id)
+                          AND NOT EXISTS (SELECT 1 FROM profiles WHERE avatar_media_id = ma.id)
+                        """,
+                        (post["media_id"],),
+                    ).fetchone()
+                    if media:
+                        connection.execute("DELETE FROM media_assets WHERE id = ?", (post["media_id"],))
+                        storage_to_delete = media["storage_name"]
+            elif payload.remove_content and report["target_type"] == "comment":
+                connection.execute("DELETE FROM comments WHERE id = ?", (report["target_id"],))
+            connection.execute(
+                """
+                UPDATE content_reports
+                SET status = ?, resolved_at = ?, resolved_by = ?
+                WHERE id = ?
+                """,
+                (payload.status, now, admin["id"], report_id),
+            )
+            connection.commit()
+        if storage_to_delete:
+            _delete_stored_media(config, storage_to_delete)
+        return {"report_id": report_id, "status": payload.status, "content_removed": bool(payload.remove_content)}
 
     @app.delete("/api/comments/{comment_id}")
     def delete_comment(comment_id: int, user: dict = Depends(current_user)):

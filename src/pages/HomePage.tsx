@@ -5,6 +5,7 @@ import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { useAuth } from "@/auth/useAuth";
 import { Logo } from "@/components/ui/Logo";
 import { socialApi, type MessageUser, type SocialPost, type SocialUser, type Story, type StoryComment } from "@/social/api";
+import { NotesBar } from "@/social/NotesBar";
 import { PostCard } from "@/social/PostCard";
 import { formatRelativeTime } from "@/social/formatRelativeTime";
 
@@ -251,6 +252,8 @@ export function HomePage() {
               <Link to="/create" className="flex h-10 items-center gap-2 rounded-full bg-primary px-4 text-sm font-bold text-white transition hover:brightness-110"><PlusSquare size={17} /> Create post</Link>
             </div>
           </header>
+
+          <NotesBar myAvatarUrl={myAvatarUrl} />
 
           <section className="mb-5 overflow-hidden rounded-[24px] border border-line/[0.08] bg-gradient-to-br from-surface via-surface to-primary/[0.07] px-4 py-4 shadow-[0_12px_36px_rgba(0,0,0,0.12)] sm:px-5" aria-label="Stories">
             <div className="mb-4 flex items-center justify-between gap-3">

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Bookmark, Camera, Clapperboard, Grid2X2, Link as LinkIcon, LockKeyhole, MessageCircle, Pencil, Settings, Users, X } from "lucide-react";
+import { BadgeCheck, Bookmark, Camera, Clapperboard, Grid2X2, Link as LinkIcon, LockKeyhole, MessageCircle, Pencil, Settings, Users, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { useAuth } from "@/auth/useAuth";
 import { socialApi, type SocialPost, type SocialProfile, type SocialUser } from "@/social/api";
@@ -197,7 +197,10 @@ export function ProfilePage() {
         <header className="relative flex items-center gap-3 px-4 pb-1 pt-4 sm:px-7 sm:pt-6">
           <div className="min-w-0 flex-1">
             <p className="mb-1 flex items-center gap-1.5 text-[9px] font-extrabold uppercase tracking-[0.2em] text-primary sm:text-[10px]"><span className="h-1.5 w-1.5 rounded-full bg-secondary shadow-[0_0_10px_rgba(155,133,255,0.8)]" />KSHITIJ PROFILE</p>
-            <h1 className="truncate text-lg font-extrabold tracking-tight sm:text-xl">@{profile.username}</h1>
+            <h1 className="flex items-center gap-1.5 truncate text-lg font-extrabold tracking-tight sm:text-xl">
+              <span className="truncate">@{profile.username}</span>
+              {profile.is_verified && <BadgeCheck size={18} className="shrink-0 text-sky-500" aria-label="Verified account" />}
+            </h1>
           </div>
           {isOwnProfile && <Link to="/settings" className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl border border-primary/20 bg-canvas/65 text-secondary transition hover:border-primary/40 hover:bg-primary/10 hover:text-ink" aria-label="Settings"><Settings size={18} /></Link>}
         </header>
