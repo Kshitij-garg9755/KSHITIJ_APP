@@ -155,7 +155,7 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
           )}
           {heartBurst && (
             <div className="pointer-events-none absolute inset-0 grid place-items-center">
-              <Heart size={84} className="animate-ping text-white drop-shadow-[0_6px_24px_rgba(0,0,0,0.6)]" fill="currentColor" />
+              <Heart size={96} className="animate-heart-pop text-rose-500 drop-shadow-[0_10px_28px_rgba(0,0,0,0.6)]" fill="currentColor" />
             </div>
           )}
         </div>
@@ -169,7 +169,7 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
           <p className="whitespace-pre-wrap text-xl font-semibold leading-8"><CaptionText text={localPost.caption} /></p>
           {heartBurst && (
             <div className="pointer-events-none absolute inset-0 grid place-items-center">
-              <Heart size={84} className="animate-ping text-rose-500 drop-shadow-lg" fill="currentColor" />
+              <Heart size={92} className="animate-heart-pop text-rose-500 drop-shadow-lg" fill="currentColor" />
             </div>
           )}
         </div>

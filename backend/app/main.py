@@ -513,6 +513,14 @@ def _initialize_database(database_path: str) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_post_saves_user_created
                 ON post_saves(user_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS post_views (
+                post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (post_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_post_views_post
+                ON post_views(post_id);
             CREATE TABLE IF NOT EXISTS comments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
@@ -2522,6 +2530,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         WHERE c.post_id = p.id
                           AND commenter.deactivated_at IS NULL
                           AND commenter.deletion_requested_at IS NULL) AS comment_count,
+                       (SELECT COUNT(*) FROM post_views pv
+                        JOIN users viewer ON viewer.id = pv.user_id
+                        WHERE pv.post_id = p.id
+                          AND viewer.deactivated_at IS NULL
+                          AND viewer.deletion_requested_at IS NULL) AS view_count,
                        EXISTS(
                            SELECT 1 FROM post_likes pl
                            WHERE pl.post_id = p.id AND pl.user_id = ?
@@ -2556,6 +2569,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "created_at": row["created_at"],
                     "like_count": row["like_count"],
                     "comment_count": row["comment_count"],
+                    "view_count": row["view_count"],
                     "liked_by_me": bool(row["liked_by_me"]),
                     "saved_by_me": bool(row["saved_by_me"]),
                 }
@@ -2563,6 +2577,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ],
             "has_more": has_more,
         }
+
+    @app.get("/api/hashtags/trending")
+    def list_trending_hashtags(
+        limit: int = Query(default=10, ge=1, le=20),
+        user: dict = Depends(current_user),
+    ):
+        hashtag_pattern = re.compile(r"#([a-zA-Z0-9_]{1,50})")
+        counts: dict[str, int] = {}
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT p.caption
+                FROM posts p
+                JOIN users u ON u.id = p.author_id
+                WHERE u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
+                  AND p.caption LIKE '%#%'
+                  AND (p.author_id = ? OR u.is_private = 0 OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = p.author_id))
+                  AND NOT EXISTS(SELECT 1 FROM user_blocks b WHERE (b.blocker_id = ? AND b.blocked_id = p.author_id) OR (b.blocker_id = p.author_id AND b.blocked_id = ?))
+                ORDER BY p.id DESC
+                LIMIT 200
+                """,
+                (user["id"], user["id"], user["id"], user["id"]),
+            ).fetchall()
+        for row in rows:
+            seen_in_post: set[str] = set()
+            for match in hashtag_pattern.findall(row["caption"] or ""):
+                tag = match.lower()
+                if tag not in seen_in_post:
+                    seen_in_post.add(tag)
+                    counts[tag] = counts.get(tag, 0) + 1
+        ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:limit]
+        return {"hashtags": [{"tag": tag, "count": count} for tag, count in ranked]}
 
     @app.get("/api/posts/saved")
     def list_saved_posts(
@@ -2585,6 +2632,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         WHERE c.post_id = p.id
                           AND commenter.deactivated_at IS NULL
                           AND commenter.deletion_requested_at IS NULL) AS comment_count,
+                       (SELECT COUNT(*) FROM post_views pv
+                        JOIN users viewer ON viewer.id = pv.user_id
+                        WHERE pv.post_id = p.id
+                          AND viewer.deactivated_at IS NULL
+                          AND viewer.deletion_requested_at IS NULL) AS view_count,
                        EXISTS(
                            SELECT 1 FROM post_likes pl
                            WHERE pl.post_id = p.id AND pl.user_id = ?
@@ -2619,6 +2671,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "created_at": row["created_at"],
                     "like_count": row["like_count"],
                     "comment_count": row["comment_count"],
+                    "view_count": row["view_count"],
                     "liked_by_me": bool(row["liked_by_me"]),
                     "saved_by_me": True,
                 }
@@ -2697,6 +2750,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "created_at": now,
                     "like_count": 0,
                     "comment_count": 0,
+                    "view_count": 0,
                     "liked_by_me": False,
                     "saved_by_me": False,
                 }
@@ -2757,6 +2811,92 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if storage_name:
             _delete_stored_media(config, storage_name)
         return {"deleted": True}
+
+    @app.get("/api/posts/{post_id}/likes")
+    def list_post_likes(
+        post_id: int,
+        limit: int = Query(default=50, ge=1, le=100),
+        user: dict = Depends(current_user),
+    ):
+        with _database_connection(config.database_path) as connection:
+            post = connection.execute(
+                """
+                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
+            ).fetchone()
+            if post is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            _require_profile_content(connection, post["author_id"], user["id"])
+            rows = connection.execute(
+                """
+                SELECT u.id, u.username, u.full_name, pr.avatar_media_id,
+                       EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = u.id) AS is_following
+                FROM post_likes pl
+                JOIN users u ON u.id = pl.user_id
+                LEFT JOIN profiles pr ON pr.user_id = u.id
+                WHERE pl.post_id = ?
+                  AND u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
+                  AND NOT EXISTS(
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = u.id AND b.blocked_id = ?)
+                         OR (b.blocker_id = ? AND b.blocked_id = u.id)
+                  )
+                ORDER BY pl.created_at DESC
+                LIMIT ?
+                """,
+                (user["id"], post_id, user["id"], user["id"], limit),
+            ).fetchall()
+        return {
+            "users": [
+                {
+                    "id": row["id"],
+                    "username": row["username"],
+                    "full_name": row["full_name"],
+                    "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "is_following": bool(row["is_following"]),
+                    "is_online": False,
+                }
+                for row in rows
+            ]
+        }
+
+    @app.post("/api/posts/{post_id}/view")
+    def record_post_view(post_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            post = connection.execute(
+                """
+                SELECT p.id, p.author_id FROM posts p JOIN users owner ON owner.id = p.author_id
+                WHERE p.id = ? AND owner.deactivated_at IS NULL
+                  AND owner.deletion_requested_at IS NULL
+                """,
+                (post_id,),
+            ).fetchone()
+            if post is None:
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            if not _can_view_profile_content(connection, post["author_id"], user["id"]):
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+            connection.execute(
+                "INSERT OR IGNORE INTO post_views(post_id, user_id, created_at) VALUES (?, ?, ?)",
+                (post_id, user["id"], now),
+            )
+            view_count = connection.execute(
+                """
+                SELECT COUNT(*) AS count FROM post_views pv JOIN users viewer ON viewer.id = pv.user_id
+                WHERE pv.post_id = ? AND viewer.deactivated_at IS NULL
+                  AND viewer.deletion_requested_at IS NULL
+                """,
+                (post_id,),
+            ).fetchone()["count"]
+            connection.commit()
+        return {"view_count": view_count}
 
     @app.post("/api/posts/{post_id}/likes")
     def like_post(post_id: int, user: dict = Depends(current_user)):
@@ -2896,8 +3036,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rows = connection.execute(
                 """
                 SELECT c.id, c.post_id, c.author_id, u.username AS author_username,
-                       u.full_name AS author_name, c.body, c.created_at
-                FROM comments c JOIN users u ON u.id = c.author_id
+                       u.full_name AS author_name, pr.avatar_media_id, c.body, c.created_at
+                FROM comments c
+                JOIN users u ON u.id = c.author_id
+                LEFT JOIN profiles pr ON pr.user_id = u.id
                 WHERE c.post_id = ?
                   AND u.deactivated_at IS NULL
                   AND u.deletion_requested_at IS NULL
@@ -2910,7 +3052,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """,
                 (post_id, user["id"], user["id"], limit),
             ).fetchall()
-        return {"comments": [dict(row) for row in reversed(rows)]}
+        return {
+            "comments": [
+                {
+                    "id": row["id"],
+                    "post_id": row["post_id"],
+                    "author_id": row["author_id"],
+                    "author_username": row["author_username"],
+                    "author_name": row["author_name"],
+                    "author_avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "body": row["body"],
+                    "created_at": row["created_at"],
+                }
+                for row in reversed(rows)
+            ]
+        }
 
     @app.post("/api/posts/{post_id}/comments", status_code=status.HTTP_201_CREATED)
     def create_post_comment(post_id: int, payload: CommentCreate, user: dict = Depends(current_user)):
@@ -2943,12 +3099,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             should_notify = _create_notification(
                 connection, post["author_id"], user["id"], "comment", now, post_id
             )
+            profile = connection.execute(
+                "SELECT avatar_media_id FROM profiles WHERE user_id = ?", (user["id"],)
+            ).fetchone()
             comment = {
                 "id": cursor.fetchone()["id"],
                 "post_id": post_id,
                 "author_id": user["id"],
                 "author_username": user["username"],
                 "author_name": user["full_name"],
+                "author_avatar_url": (
+                    f"/api/media/{profile['avatar_media_id']}"
+                    if profile and profile["avatar_media_id"]
+                    else None
+                ),
                 "body": payload.body,
                 "created_at": now,
             }
@@ -2956,6 +3120,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if should_notify:
             _send_push_notification(config, post["author_id"], user["id"], "comment", post_id)
         return {"comment": comment}
+
+    @app.delete("/api/comments/{comment_id}")
+    def delete_comment(comment_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT c.id, c.author_id, p.author_id AS post_author_id
+                FROM comments c
+                JOIN posts p ON p.id = c.post_id
+                WHERE c.id = ?
+                """,
+                (comment_id,),
+            ).fetchone()
+            if row is None or (row["author_id"] != user["id"] and row["post_author_id"] != user["id"]):
+                connection.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Comment not found")
+            connection.execute("DELETE FROM comments WHERE id = ?", (comment_id,))
+            connection.commit()
+        return {"deleted": True}
 
     @app.api_route("/api/media/{media_id}", methods=["GET", "HEAD"])
     def get_media(media_id: str, request: Request, user: dict = Depends(current_user)):

@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { Search } from "lucide-react";
+import { Clapperboard, Flame, Heart, MessageCircle, Search } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
-import { socialApi, type SocialPost, type SocialUser } from "@/social/api";
+import { socialApi, type SocialPost, type SocialUser, type TrendingHashtag } from "@/social/api";
 import { seekVideoPreviewFrame } from "@/social/seekVideoPreviewFrame";
 
 type ExploreFilter = "All" | "Posts" | "Reels";
@@ -14,6 +14,7 @@ export function ExplorePage() {
   const [filter, setFilter] = useState<ExploreFilter>("All");
   const [posts, setPosts] = useState<SocialPost[]>([]);
   const [users, setUsers] = useState<SocialUser[]>([]);
+  const [trendingTags, setTrendingTags] = useState<TrendingHashtag[]>([]);
   const [postsLoading, setPostsLoading] = useState(true);
   const [usersLoading, setUsersLoading] = useState(true);
   const [postsError, setPostsError] = useState("");
@@ -22,6 +23,20 @@ export function ExplorePage() {
   const [refreshKey, setRefreshKey] = useState(0);
 
   const kind = filter === "Posts" ? "post" : filter === "Reels" ? "reel" : undefined;
+
+  useEffect(() => {
+    let active = true;
+    socialApi.listTrendingHashtags(10)
+      .then(({ hashtags }) => {
+        if (active) setTrendingTags(hashtags);
+      })
+      .catch(() => {
+        // Non-critical section
+      });
+    return () => {
+      active = false;
+    };
+  }, [refreshKey]);
 
   useEffect(() => {
     const tag = searchParams.get("tag");
@@ -98,6 +113,34 @@ export function ExplorePage() {
         <input value={query} onChange={(event) => setQuery(event.target.value)} className="h-full flex-1 bg-transparent px-3 text-sm outline-none placeholder:text-muted" placeholder="Search people, captions, or #hashtags" aria-label="Search people and posts" />
       </label>
 
+      {trendingTags.length > 0 && (
+        <section className="mt-4" aria-label="Trending hashtags">
+          <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
+            <span className="inline-flex shrink-0 items-center gap-1 text-xs font-extrabold text-primary">
+              <Flame size={14} /> Trending
+            </span>
+            {trendingTags.map((item) => {
+              const activeTag = query.trim().toLowerCase() === `#${item.tag}`;
+              return (
+                <button
+                  key={item.tag}
+                  type="button"
+                  onClick={() => setQuery(activeTag ? "" : `#${item.tag}`)}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-bold transition ${
+                    activeTag
+                      ? "border-primary bg-primary text-white"
+                      : "border-line/[0.10] bg-surface text-ink hover:border-primary/50"
+                  }`}
+                >
+                  #{item.tag}
+                  <span className={`text-[10px] ${activeTag ? "text-white/80" : "text-muted"}`}>{item.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       <section className="mt-6" aria-label="People">
         <div className="mb-3 flex items-center justify-between"><h2 className="text-base font-bold">{query.trim() ? "Search results" : "People to follow"}</h2><span className="text-xs text-muted">Real KSHITIJ accounts</span></div>
         {actionError && <p role="alert" className="mb-3 rounded-xl bg-red-500/10 p-3 text-sm text-red-500">{actionError}</p>}
@@ -141,7 +184,16 @@ export function ExplorePage() {
                 ) : (
                   <span className="grid h-full place-items-center bg-gradient-to-br from-primary/20 to-secondary/20 p-4 text-center text-sm">{post.caption}</span>
                 )}
-                <span className="absolute inset-0 flex items-end bg-gradient-to-t from-black/75 via-transparent to-transparent p-3 text-left opacity-0 transition group-hover:opacity-100">
+                {post.kind === "reel" && (
+                  <span className="absolute right-2 top-2 grid h-7 w-7 place-items-center rounded-full bg-black/50 text-white backdrop-blur-md" aria-hidden="true">
+                    <Clapperboard size={13} />
+                  </span>
+                )}
+                <span className="absolute inset-0 flex flex-col justify-end bg-gradient-to-t from-black/80 via-black/15 to-transparent p-3 text-left opacity-0 transition group-hover:opacity-100">
+                  <span className="mb-1 flex items-center gap-3 text-[11px] font-bold text-white">
+                    <span className="inline-flex items-center gap-1"><Heart size={12} fill="white" /> {post.like_count}</span>
+                    <span className="inline-flex items-center gap-1"><MessageCircle size={12} fill="white" /> {post.comment_count}</span>
+                  </span>
                   <span className="line-clamp-2 text-xs font-semibold text-white">{post.author_name}{post.caption ? ` · ${post.caption}` : ""}</span>
                 </span>
               </Link>

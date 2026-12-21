@@ -35,6 +35,22 @@ export function HomePage() {
   const [shareSending, setShareSending] = useState(false);
   const [shareError, setShareError] = useState("");
   const [shareFeedback, setShareFeedback] = useState("");
+  const [myAvatarUrl, setMyAvatarUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!user?.username) return;
+    let active = true;
+    socialApi.getProfile(user.username)
+      .then(({ profile }) => {
+        if (active) setMyAvatarUrl(profile.avatar_url);
+      })
+      .catch(() => {
+        // Fallback to initials
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.username]);
 
   useEffect(() => {
     let active = true;
@@ -255,7 +271,7 @@ export function HomePage() {
                 >
                   <ProfileAvatar
                     name={user?.full_name || "Your story"}
-                    avatarUrl={ownStoryGroup?.user.avatar_url}
+                    avatarUrl={ownStoryGroup?.user.avatar_url || myAvatarUrl}
                     size="lg"
                     className="h-full w-full border-[3px] border-surface shadow-lg"
                   />
@@ -355,7 +371,7 @@ export function HomePage() {
         <aside className="hidden xl:block">
           <div className="sticky top-8 space-y-5">
             <section className="flex items-center gap-3 px-1 py-2">
-              <ProfileAvatar name={user?.full_name || "Your account"} size="md" />
+              <ProfileAvatar name={user?.full_name || "Your account"} avatarUrl={myAvatarUrl} size="md" />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-bold">{user?.full_name || "Your account"}</p>
                 <p className="truncate text-xs text-muted">@{user?.username || "username"}</p>
@@ -461,7 +477,7 @@ export function HomePage() {
       )}
 
       {shareFeedback && (
-        <div role="status" className="fixed bottom-20 left-1/2 z-[110] flex -translate-x-1/2 items-center gap-3 rounded-full border border-line/[0.10] bg-surface px-4 py-2 text-sm shadow-xl">
+        <div role="status" className="animate-toast-in fixed bottom-20 left-1/2 z-[110] flex -translate-x-1/2 items-center gap-3 rounded-full border border-line/[0.10] bg-surface px-4 py-2 text-sm shadow-xl">
           {shareFeedback}
           <button type="button" onClick={() => setShareFeedback("")} aria-label="Dismiss share status" className="grid h-6 w-6 place-items-center rounded-full text-muted hover:bg-elevated"><X size={14} /></button>
         </div>

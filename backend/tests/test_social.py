@@ -1181,6 +1181,40 @@ class SocialApiTests(unittest.TestCase):
         self.assertEqual(edited.status_code, 200)
         self.assertEqual(edited.json()["caption"], "Updated #nature")
 
+    def test_views_likes_list_comment_delete_and_trending_hashtags(self):
+        self.register(self.first, "reelcreator@gmail.com", "Reel Creator")
+        self.register(self.second, "fan@gmail.com", "Fan User")
+
+        post_res = self.first.post("/api/posts", data={"kind": "post", "caption": "Hello #india #music"})
+        self.assertEqual(post_res.status_code, 201)
+        post_id = post_res.json()["post"]["id"]
+        self.first.post("/api/posts", data={"kind": "post", "caption": "More #india vibes"})
+
+        # Trending hashtags ranked by count
+        trending = self.second.get("/api/hashtags/trending")
+        self.assertEqual(trending.status_code, 200)
+        self.assertEqual(trending.json()["hashtags"][0], {"tag": "india", "count": 2})
+
+        # Views count uniquely per user
+        v1 = self.second.post(f"/api/posts/{post_id}/view")
+        v2 = self.second.post(f"/api/posts/{post_id}/view")
+        self.assertEqual(v1.status_code, 200)
+        self.assertEqual(v1.json()["view_count"], 1)
+        self.assertEqual(v2.json()["view_count"], 1)
+
+        # Who liked list
+        self.second.post(f"/api/posts/{post_id}/likes")
+        likes_list = self.first.get(f"/api/posts/{post_id}/likes")
+        self.assertEqual(likes_list.status_code, 200)
+        self.assertEqual([u["full_name"] for u in likes_list.json()["users"]], ["Fan User"])
+
+        # Comment delete (author can delete own comment)
+        c_res = self.second.post(f"/api/posts/{post_id}/comments", json={"body": "Awesome!"})
+        self.assertEqual(c_res.status_code, 201)
+        comment_id = c_res.json()["comment"]["id"]
+        self.assertEqual(self.second.delete(f"/api/comments/{comment_id}").status_code, 200)
+        self.assertEqual(self.first.get(f"/api/posts/{post_id}/comments").json()["comments"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

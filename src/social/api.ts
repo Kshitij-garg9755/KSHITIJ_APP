@@ -13,6 +13,7 @@ export type SocialPost = {
   created_at: number;
   like_count: number;
   comment_count: number;
+  view_count?: number;
   liked_by_me: boolean;
   saved_by_me?: boolean;
 };
@@ -47,8 +48,14 @@ export type PostComment = {
   author_id: number;
   author_username: string;
   author_name: string;
+  author_avatar_url?: string | null;
   body: string;
   created_at: number;
+};
+
+export type TrendingHashtag = {
+  tag: string;
+  count: number;
 };
 
 export type Story = {
@@ -152,6 +159,12 @@ export const socialApi = {
       body: JSON.stringify({ caption }),
     }),
   listSavedPosts: () => request<{ posts: SocialPost[] }>("/posts/saved"),
+  listTrendingHashtags: (limit = 10) =>
+    request<{ hashtags: TrendingHashtag[] }>(`/hashtags/trending?limit=${limit}`),
+  listPostLikes: (postId: number) =>
+    request<{ users: SocialUser[] }>(`/posts/${postId}/likes`),
+  recordPostView: (postId: number) =>
+    request<{ view_count: number }>(`/posts/${postId}/view`, { method: "POST" }),
   createPost: (input: { caption: string; kind: "post" | "reel"; file?: File }) => {
     const body = new FormData();
     body.set("caption", input.caption);
@@ -249,6 +262,8 @@ export const socialApi = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ body }),
     }),
+  deleteComment: (commentId: number) =>
+    request<{ deleted: boolean }>(`/comments/${commentId}`, { method: "DELETE" }),
   deletePost: (postId: number) =>
     request<{ deleted: boolean }>(`/posts/${postId}`, { method: "DELETE" }),
   listNotifications: () =>
