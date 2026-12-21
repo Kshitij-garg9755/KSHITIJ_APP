@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { BadgeCheck, Bell, ChevronLeft, ChevronRight, Eye, Heart, MessageCircle, Plus, PlusSquare, Send, Trash2, X } from "lucide-react";
+import { BadgeCheck, Bell, ChevronLeft, ChevronRight, Eye, Heart, MessageCircle, Plus, PlusSquare, RefreshCw, Send, Star, Trash2, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { useAuth } from "@/auth/useAuth";
 import { Logo } from "@/components/ui/Logo";
@@ -26,9 +26,11 @@ export function HomePage() {
   const [storyBusy, setStoryBusy] = useState(false);
   const [activeStory, setActiveStory] = useState<Story | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
-  const [feedMode, setFeedMode] = useState<"all" | "following">("all");
+  const [feedMode, setFeedMode] = useState<"all" | "following" | "favorites">("all");
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [hiddenUndoId, setHiddenUndoId] = useState<number | null>(null);
   const [sharePost, setSharePost] = useState<SocialPost | null>(null);
   const [shareUsers, setShareUsers] = useState<MessageUser[]>([]);
   const [shareRecipientId, setShareRecipientId] = useState<number | null>(null);
@@ -57,7 +59,10 @@ export function HomePage() {
     let active = true;
     setLoading(true);
     setError("");
-    socialApi.listPosts(undefined, undefined, undefined, undefined, 15, { followingOnly: feedMode === "following" })
+    socialApi.listPosts(undefined, undefined, undefined, undefined, 15, {
+      followingOnly: feedMode === "following",
+      favoritesOnly: feedMode === "favorites",
+    })
       .then(({ posts: loadedPosts, has_more }) => {
         if (active) {
           setPosts(loadedPosts);
@@ -68,7 +73,10 @@ export function HomePage() {
         if (active) setError(requestError instanceof Error ? requestError.message : "Could not load your feed.");
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       });
     socialApi.listStories()
       .then(({ stories: loadedStories }) => {
@@ -142,6 +150,27 @@ export function HomePage() {
     }
   }
 
+  function handleRefreshFeed() {
+    setRefreshing(true);
+    setRefreshKey((k) => k + 1);
+  }
+
+  function handleHiddenPost(postId: number) {
+    setPosts((current) => current.filter((item) => item.id !== postId));
+    setHiddenUndoId(postId);
+    window.setTimeout(() => {
+      setHiddenUndoId((current) => (current === postId ? null : current));
+    }, 5000);
+  }
+
+  async function undoHidePost() {
+    if (!hiddenUndoId) return;
+    const id = hiddenUndoId;
+    setHiddenUndoId(null);
+    await socialApi.unhidePost(id).catch(() => undefined);
+    setRefreshKey((k) => k + 1);
+  }
+
   async function loadMorePosts() {
     if (!hasMore || loadingMore || posts.length === 0) return;
     const lastId = posts[posts.length - 1]?.id;
@@ -150,6 +179,7 @@ export function HomePage() {
     try {
       const { posts: morePosts, has_more } = await socialApi.listPosts(undefined, undefined, undefined, lastId, 15, {
         followingOnly: feedMode === "following",
+        favoritesOnly: feedMode === "favorites",
       });
       setPosts((current) => {
         const existing = new Set(current.map((item) => item.id));
@@ -304,13 +334,13 @@ export function HomePage() {
             {storyError && <p role="alert" className="mt-3 text-xs text-red-500">{storyError}</p>}
           </section>
 
-          <div className="mb-4 flex gap-2 rounded-2xl border border-line/[0.08] bg-surface/80 p-1.5" role="tablist" aria-label="Feed filter">
+          <div className="mb-4 flex items-center gap-2 rounded-2xl border border-line/[0.09] bg-surface/90 p-1.5 shadow-sm" role="tablist" aria-label="Feed filter">
             <button
               type="button"
               role="tab"
               aria-selected={feedMode === "all"}
               onClick={() => setFeedMode("all")}
-              className={`h-10 flex-1 rounded-xl text-xs font-extrabold uppercase tracking-wider transition ${feedMode === "all" ? "bg-primary text-white shadow-sm" : "text-muted hover:text-ink"}`}
+              className={`h-10 flex-1 rounded-xl text-[11px] font-extrabold uppercase tracking-wider transition ${feedMode === "all" ? "bg-gradient-to-r from-primary to-secondary text-white shadow-sm" : "text-muted hover:text-ink"}`}
             >
               For You
             </button>
@@ -319,9 +349,28 @@ export function HomePage() {
               role="tab"
               aria-selected={feedMode === "following"}
               onClick={() => setFeedMode("following")}
-              className={`h-10 flex-1 rounded-xl text-xs font-extrabold uppercase tracking-wider transition ${feedMode === "following" ? "bg-primary text-white shadow-sm" : "text-muted hover:text-ink"}`}
+              className={`h-10 flex-1 rounded-xl text-[11px] font-extrabold uppercase tracking-wider transition ${feedMode === "following" ? "bg-gradient-to-r from-primary to-secondary text-white shadow-sm" : "text-muted hover:text-ink"}`}
             >
               Following
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={feedMode === "favorites"}
+              onClick={() => setFeedMode("favorites")}
+              className={`inline-flex h-10 flex-1 items-center justify-center gap-1 rounded-xl text-[11px] font-extrabold uppercase tracking-wider transition ${feedMode === "favorites" ? "bg-gradient-to-r from-amber-500 to-fuchsia-500 text-white shadow-sm" : "text-muted hover:text-ink"}`}
+            >
+              <Star size={12} fill={feedMode === "favorites" ? "currentColor" : "none"} /> Favorites
+            </button>
+            <button
+              type="button"
+              onClick={handleRefreshFeed}
+              disabled={refreshing}
+              aria-label="Refresh feed"
+              title="Refresh feed"
+              className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-muted transition hover:bg-elevated hover:text-ink"
+            >
+              <RefreshCw size={15} className={refreshing ? "animate-spin" : ""} />
             </button>
           </div>
 
@@ -353,6 +402,7 @@ export function HomePage() {
                 post={post}
                 currentUserId={user?.id}
                 onDeleted={() => setPosts((current) => current.filter((item) => item.id !== post.id))}
+                onHidden={handleHiddenPost}
                 onShareToMessages={() => void openPostShare(post)}
               />
             ))}
@@ -476,6 +526,15 @@ export function HomePage() {
               </button>
             </div>
           </section>
+        </div>
+      )}
+
+      {hiddenUndoId !== null && (
+        <div role="status" className="animate-toast-in fixed bottom-20 left-1/2 z-[120] flex -translate-x-1/2 items-center gap-3 rounded-full border border-line/[0.12] bg-surface px-4 py-2.5 text-xs font-bold shadow-2xl">
+          <span>Post hidden from feed</span>
+          <button type="button" onClick={() => void undoHidePost()} className="text-primary underline">
+            Undo
+          </button>
         </div>
       )}
 

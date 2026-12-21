@@ -1,6 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { Archive, BadgeCheck, Check, Flag, Heart, MoreHorizontal, Pencil, Pin, X } from "lucide-react";
+import {
+  Archive,
+  BadgeCheck,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  EyeOff,
+  Flag,
+  Heart,
+  MapPin,
+  MoreHorizontal,
+  Music,
+  Pencil,
+  Pin,
+  User,
+  X,
+} from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { CaptionText } from "@/social/CaptionText";
 import { PostActions } from "@/social/PostActions";
@@ -8,10 +24,17 @@ import { socialApi, type SocialPost } from "@/social/api";
 import { formatRelativeTime } from "@/social/formatRelativeTime";
 import { seekVideoPreviewFrame } from "@/social/seekVideoPreviewFrame";
 
-export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: {
+export function PostCard({
+  post,
+  currentUserId,
+  onDeleted,
+  onHidden,
+  onShareToMessages,
+}: {
   post: SocialPost;
   currentUserId?: number;
   onDeleted?: () => void;
+  onHidden?: (postId: number) => void;
   onShareToMessages?: () => void;
 }) {
   const isMine = post.author_id === currentUserId;
@@ -25,6 +48,72 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
   const [savingCaption, setSavingCaption] = useState(false);
   const [captionError, setCaptionError] = useState("");
   const [reportStatus, setReportStatus] = useState("");
+  const [captionExpanded, setCaptionExpanded] = useState(false);
+  const [slideIndex, setSlideIndex] = useState(0);
+
+  const mediaItems =
+    localPost.media_items && localPost.media_items.length > 0
+      ? localPost.media_items
+      : localPost.media_url && localPost.media_type
+        ? [{ url: localPost.media_url, type: localPost.media_type }]
+        : [];
+  const activeSlide = mediaItems[slideIndex] ?? mediaItems[0] ?? null;
+
+  useEffect(() => {
+    setLocalPost(post);
+    setCaptionDraft(post.caption);
+  }, [post]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (post.kind !== "reel" || !video) return;
+    let active = true;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
+          video.muted = true;
+          video
+            .play()
+            .then(() => {
+              if (active) setPlaybackError("");
+            })
+            .catch((playError: unknown) => {
+              if (!active || (playError instanceof DOMException && playError.name === "AbortError")) return;
+              setPlaybackError(
+                playError instanceof DOMException && playError.name === "NotAllowedError"
+                  ? "Tap the video to start playback."
+                  : "This reel could not start playing.",
+              );
+            });
+        } else {
+          video.pause();
+        }
+      },
+      { threshold: [0, 0.6] },
+    );
+    observer.observe(video);
+    return () => {
+      active = false;
+      observer.disconnect();
+      video.pause();
+    };
+  }, [post.id, post.kind, slideIndex]);
+
+  async function saveCaption() {
+    if (savingCaption) return;
+    setSavingCaption(true);
+    setCaptionError("");
+    try {
+      const updated = await socialApi.updatePostCaption(localPost.id, captionDraft.trim());
+      setLocalPost((current) => ({ ...current, caption: updated.caption }));
+      setEditing(false);
+    } catch (requestError) {
+      setCaptionError(requestError instanceof Error ? requestError.message : "Could not update caption.");
+    } finally {
+      setSavingCaption(false);
+    }
+  }
 
   async function togglePin() {
     setMenuOpen(false);
@@ -52,6 +141,17 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
     }
   }
 
+  async function hideThisPost() {
+    setMenuOpen(false);
+    try {
+      await socialApi.hidePost(localPost.id);
+      onHidden?.(localPost.id);
+    } catch (requestError) {
+      setReportStatus(requestError instanceof Error ? requestError.message : "Could not hide post.");
+      window.setTimeout(() => setReportStatus(""), 2500);
+    }
+  }
+
   async function reportPost(reason: string) {
     setMenuOpen(false);
     try {
@@ -67,101 +167,70 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
     window.setTimeout(() => setReportStatus(""), 3000);
   }
 
-  useEffect(() => {
-    setLocalPost(post);
-    setCaptionDraft(post.caption);
-  }, [post]);
-
-  async function saveCaption() {
-    if (savingCaption) return;
-    setSavingCaption(true);
-    setCaptionError("");
-    try {
-      const updated = await socialApi.updatePostCaption(localPost.id, captionDraft.trim());
-      setLocalPost((current) => ({ ...current, caption: updated.caption }));
-      setEditing(false);
-    } catch (requestError) {
-      setCaptionError(requestError instanceof Error ? requestError.message : "Could not update caption.");
-    } finally {
-      setSavingCaption(false);
-    }
-  }
-
   async function handleDoubleTapLike() {
     setHeartBurst(true);
-    window.setTimeout(() => setHeartBurst(false), 650);
+    window.setTimeout(() => setHeartBurst(false), 750);
     if (localPost.liked_by_me) return;
+    setLocalPost((current) => ({ ...current, liked_by_me: true, like_count: current.like_count + 1 }));
     try {
       const result = await socialApi.likePost(localPost.id);
       setLocalPost((current) => ({ ...current, liked_by_me: result.liked, like_count: result.like_count }));
     } catch {
-      // Ignore transient error; user can retry via heart button
+      setLocalPost((current) => ({ ...current, liked_by_me: false, like_count: Math.max(0, current.like_count - 1) }));
     }
   }
 
-  useEffect(() => {
-    const video = videoRef.current;
-    if (post.kind !== "reel" || !video) return;
-    let active = true;
-    const observer = new IntersectionObserver((entries) => {
-      const entry = entries[0];
-      if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
-        video.muted = true;
-        video.play()
-          .then(() => {
-            if (active) setPlaybackError("");
-          })
-          .catch((playError: unknown) => {
-            if (!active || (playError instanceof DOMException && playError.name === "AbortError")) return;
-            setPlaybackError(
-              playError instanceof DOMException && playError.name === "NotAllowedError"
-                ? "Tap the video to start playback."
-                : "This reel could not start playing.",
-            );
-          });
-      } else {
-        video.pause();
-      }
-    }, { threshold: [0, 0.6] });
-    observer.observe(video);
-    return () => {
-      active = false;
-      observer.disconnect();
-      video.pause();
-    };
-  }, [post.id, post.kind]);
+  const isLongCaption = localPost.caption.length > 130 || localPost.caption.split("\n").length > 3;
+  const shownCaption =
+    !captionExpanded && isLongCaption ? `${localPost.caption.slice(0, 125).trimEnd()}…` : localPost.caption;
 
   return (
-    <article id={`post-${post.id}`} className="overflow-hidden rounded-[22px] border border-line/[0.08] bg-surface shadow-sm">
+    <article
+      id={`post-${post.id}`}
+      className="surface-lift overflow-hidden rounded-[26px] border border-line/[0.09] bg-surface shadow-[0_12px_36px_rgba(0,0,0,0.12)]"
+    >
       <header className="flex items-center gap-3 px-4 py-3.5">
         <Link to={`/profile/${encodeURIComponent(post.author_username)}`} aria-label={`${post.author_name}'s profile`}>
           <ProfileAvatar name={post.author_name} avatarUrl={post.author_avatar_url} size="sm" ring />
         </Link>
         <div className="min-w-0 flex-1">
-          <Link to={`/profile/${encodeURIComponent(post.author_username)}`} className="inline-flex items-center gap-1 truncate text-sm font-bold hover:underline">
-            <span className="truncate">{isMine ? "You" : post.author_name}</span>
-            {localPost.author_is_verified && <BadgeCheck size={14} className="shrink-0 text-sky-500" aria-label="Verified" />}
-          </Link>
-          <p className="mt-0.5 flex items-center gap-1.5 text-[11px] capitalize text-muted">
-            <span>{post.kind}</span>
+          <div className="flex items-center gap-1.5">
+            <Link
+              to={`/profile/${encodeURIComponent(post.author_username)}`}
+              className="inline-flex items-center gap-1 truncate text-sm font-extrabold hover:underline"
+            >
+              <span className="truncate">{isMine ? "You" : post.author_name}</span>
+              {localPost.author_is_verified && (
+                <BadgeCheck size={14} className="shrink-0 text-sky-500" aria-label="Verified" />
+              )}
+            </Link>
             {localPost.pinned && (
-              <span className="inline-flex items-center gap-0.5 rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-bold normal-case text-primary">
+              <span className="inline-flex items-center gap-0.5 rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-bold text-primary">
                 <Pin size={10} /> Pinned
               </span>
             )}
-          </p>
+          </div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted">
+            <span className="capitalize">{post.kind}</span>
+            {localPost.location && (
+              <span className="inline-flex items-center gap-0.5 truncate">
+                · <MapPin size={11} className="text-primary" /> {localPost.location}
+              </span>
+            )}
+          </div>
         </div>
+
         <div className="relative">
           <button
             type="button"
             onClick={() => setMenuOpen((open) => !open)}
-            className="grid h-9 w-9 place-items-center rounded-full text-muted hover:bg-elevated hover:text-ink"
+            className="grid h-9 w-9 place-items-center rounded-full text-muted transition hover:bg-elevated hover:text-ink"
             aria-label="Post options"
           >
             <MoreHorizontal size={21} />
           </button>
           {menuOpen && isMine && (
-            <div className="absolute right-0 top-10 z-20 w-44 rounded-2xl border border-line/[0.10] bg-surface p-1.5 shadow-xl">
+            <div className="animate-sheet-up absolute right-0 top-10 z-20 w-44 rounded-2xl border border-line/[0.10] bg-surface p-1.5 shadow-xl">
               <button
                 type="button"
                 onClick={() => {
@@ -191,8 +260,16 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
             </div>
           )}
           {menuOpen && !isMine && (
-            <div className="absolute right-0 top-10 z-20 w-48 rounded-2xl border border-line/[0.10] bg-surface p-1.5 shadow-xl">
-              <p className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-muted">Report {localPost.kind}</p>
+            <div className="animate-sheet-up absolute right-0 top-10 z-20 w-52 rounded-2xl border border-line/[0.10] bg-surface p-1.5 shadow-xl">
+              <button
+                type="button"
+                onClick={() => void hideThisPost()}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-bold hover:bg-elevated"
+              >
+                <EyeOff size={14} /> Not interested / Hide
+              </button>
+              <div className="my-1 border-t border-line/[0.08]" />
+              <p className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-muted">Report {localPost.kind}</p>
               {["Spam", "Harassment", "Inappropriate content", "Copyright"].map((reason) => (
                 <button
                   key={reason}
@@ -208,12 +285,22 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
         </div>
       </header>
 
-      {post.media_url && (
-        <div className="relative select-none" onDoubleClick={() => void handleDoubleTapLike()}>
-          {post.media_type?.startsWith("video/") && (
+      {/* Music strip */}
+      {localPost.music_title && (
+        <div className="mx-4 mb-2 inline-flex max-w-[calc(100%-2rem)] items-center gap-1.5 rounded-full bg-gradient-to-r from-primary/12 via-fuchsia-500/10 to-secondary/10 px-3 py-1 text-[11px] font-bold text-ink">
+          <Music size={12} className="shrink-0 text-fuchsia-400" />
+          <span className="truncate">{localPost.music_title}</span>
+        </div>
+      )}
+
+      {/* Media / Carousel */}
+      {activeSlide && (
+        <div className="relative select-none bg-black" onDoubleClick={() => void handleDoubleTapLike()}>
+          {activeSlide.type.startsWith("video/") ? (
             <video
               ref={videoRef}
-              src={post.media_url}
+              key={activeSlide.url}
+              src={activeSlide.url}
               controls
               muted={post.kind === "reel"}
               loop={post.kind === "reel"}
@@ -221,13 +308,68 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
               preload="metadata"
               onLoadedMetadata={(event) => seekVideoPreviewFrame(event.currentTarget)}
               onPlay={() => setPlaybackError("")}
-              className="max-h-[80vh] w-full bg-black object-contain"
+              className="max-h-[78vh] w-full bg-black object-contain"
               aria-label={`Video posted by ${post.author_name}`}
             />
+          ) : (
+            <img
+              key={activeSlide.url}
+              src={activeSlide.url}
+              alt={`Post by ${post.author_name}`}
+              loading="lazy"
+              decoding="async"
+              className="max-h-[78vh] w-full bg-elevated object-contain"
+            />
           )}
-          {post.media_type?.startsWith("image/") && (
-            <img src={post.media_url} alt={`Post by ${post.author_name}`} loading="lazy" decoding="async" className="max-h-[80vh] w-full bg-elevated object-contain" />
+
+          {mediaItems.length > 1 && (
+            <>
+              <span className="absolute right-3 top-3 rounded-full bg-black/65 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-md">
+                {slideIndex + 1}/{mediaItems.length}
+              </span>
+              {slideIndex > 0 && (
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setSlideIndex((cur) => Math.max(0, cur - 1));
+                  }}
+                  aria-label="Previous slide"
+                  className="absolute left-3 top-1/2 grid h-9 w-9 -translate-y-1/2 place-items-center rounded-full bg-black/55 text-white backdrop-blur-md transition hover:bg-black/75"
+                >
+                  <ChevronLeft size={19} />
+                </button>
+              )}
+              {slideIndex < mediaItems.length - 1 && (
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setSlideIndex((cur) => Math.min(mediaItems.length - 1, cur + 1));
+                  }}
+                  aria-label="Next slide"
+                  className="absolute right-3 top-1/2 grid h-9 w-9 -translate-y-1/2 place-items-center rounded-full bg-black/55 text-white backdrop-blur-md transition hover:bg-black/75"
+                >
+                  <ChevronRight size={19} />
+                </button>
+              )}
+              <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 gap-1.5 rounded-full bg-black/40 px-2.5 py-1.5 backdrop-blur-sm">
+                {mediaItems.map((item, idx) => (
+                  <button
+                    key={item.url}
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setSlideIndex(idx);
+                    }}
+                    aria-label={`Slide ${idx + 1}`}
+                    className={`h-1.5 rounded-full transition-all ${idx === slideIndex ? "w-4 bg-white" : "w-1.5 bg-white/50"}`}
+                  />
+                ))}
+              </div>
+            </>
           )}
+
           {heartBurst && (
             <div className="pointer-events-none absolute inset-0 grid place-items-center">
               <Heart size={96} className="animate-heart-pop text-rose-500 drop-shadow-[0_10px_28px_rgba(0,0,0,0.6)]" fill="currentColor" />
@@ -235,13 +377,17 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
           )}
         </div>
       )}
+
       {playbackError && <p role="status" className="bg-black/70 px-4 py-2 text-xs text-white/80">{playbackError}</p>}
-      {!post.media_url && localPost.caption && !editing && (
+
+      {!activeSlide && localPost.caption && !editing && (
         <div
           onDoubleClick={() => void handleDoubleTapLike()}
-          className="relative flex min-h-48 select-none items-center justify-center bg-gradient-to-br from-primary/10 via-surface to-secondary/10 px-8 py-10 text-center"
+          className="relative flex min-h-48 select-none items-center justify-center bg-gradient-to-br from-primary/15 via-surface to-fuchsia-500/10 px-8 py-10 text-center"
         >
-          <p className="whitespace-pre-wrap text-xl font-semibold leading-8"><CaptionText text={localPost.caption} /></p>
+          <p className="whitespace-pre-wrap text-xl font-semibold leading-8">
+            <CaptionText text={localPost.caption} />
+          </p>
           {heartBurst && (
             <div className="pointer-events-none absolute inset-0 grid place-items-center">
               <Heart size={92} className="animate-heart-pop text-rose-500 drop-shadow-lg" fill="currentColor" />
@@ -282,15 +428,52 @@ export function PostCard({ post, currentUserId, onDeleted, onShareToMessages }: 
         </div>
       )}
 
-      {localPost.caption && post.media_url && !editing && (
-        <p className="whitespace-pre-wrap px-4 pb-2 pt-3 text-sm leading-6">
-          <Link to={`/profile/${encodeURIComponent(post.author_username)}`} className="mr-1.5 font-bold">{isMine ? "You" : post.author_name}</Link>
-          <CaptionText text={localPost.caption} />
+      {localPost.caption && activeSlide && !editing && (
+        <p className="whitespace-pre-wrap px-4 pb-1 pt-3 text-sm leading-6">
+          <Link to={`/profile/${encodeURIComponent(post.author_username)}`} className="mr-1.5 font-extrabold">
+            {isMine ? "You" : post.author_name}
+          </Link>
+          <CaptionText text={shownCaption} />
+          {isLongCaption && (
+            <button
+              type="button"
+              onClick={() => setCaptionExpanded((v) => !v)}
+              className="ml-1.5 text-xs font-bold text-muted hover:text-ink"
+            >
+              {captionExpanded ? "less" : "more"}
+            </button>
+          )}
         </p>
       )}
-      {reportStatus && <p role="status" className="mx-4 mb-2 rounded-xl bg-primary/10 px-3 py-2 text-xs font-semibold text-primary">{reportStatus}</p>}
-      <PostActions post={localPost} onDeleted={onDeleted} onShareToMessages={onShareToMessages} />
-      <time dateTime={new Date(post.created_at * 1000).toISOString()} className="block px-4 pb-4 text-[10px] uppercase tracking-wide text-muted">
+
+      {/* Tagged Users */}
+      {localPost.tagged_users && localPost.tagged_users.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 px-4 pb-1.5 pt-1">
+          {localPost.tagged_users.map((tagUser) => (
+            <Link
+              key={tagUser}
+              to={`/profile/${encodeURIComponent(tagUser)}`}
+              className="inline-flex items-center gap-1 rounded-full bg-elevated px-2.5 py-0.5 text-[11px] font-bold text-sky-400 hover:bg-primary/15"
+            >
+              <User size={10} /> @{tagUser}
+            </Link>
+          ))}
+        </div>
+      )}
+
+      {reportStatus && (
+        <p role="status" className="mx-4 my-2 rounded-xl bg-primary/10 px-3 py-2 text-xs font-semibold text-primary">
+          {reportStatus}
+        </p>
+      )}
+
+      <div className="pt-2">
+        <PostActions post={localPost} onDeleted={onDeleted} onShareToMessages={onShareToMessages} />
+      </div>
+      <time
+        dateTime={new Date(post.created_at * 1000).toISOString()}
+        className="block px-4 pb-4 text-[10px] font-semibold uppercase tracking-wider text-muted"
+      >
         {formatRelativeTime(post.created_at)}
       </time>
     </article>

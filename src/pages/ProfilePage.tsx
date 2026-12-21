@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Archive, ArchiveRestore, BadgeCheck, Bookmark, Camera, Clapperboard, Grid2X2, Link as LinkIcon, LockKeyhole, MessageCircle, Pencil, Pin, Repeat2, Settings, Users, X } from "lucide-react";
+import { Archive, ArchiveRestore, BadgeCheck, Bookmark, Camera, Clapperboard, Grid2X2, Link as LinkIcon, LockKeyhole, MessageCircle, Pencil, Pin, Repeat2, Settings, Star, Users, X } from "lucide-react";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
 import { useAuth } from "@/auth/useAuth";
 import { socialApi, type SocialPost, type SocialProfile, type SocialUser } from "@/social/api";
@@ -38,6 +38,7 @@ export function ProfilePage() {
   const [connectionsLoading, setConnectionsLoading] = useState(false);
   const [connectionsError, setConnectionsError] = useState("");
   const [followBusy, setFollowBusy] = useState(false);
+  const [isFavorite, setIsFavorite] = useState(false);
   const [avatarOpen, setAvatarOpen] = useState(false);
 
   useEffect(() => {
@@ -51,6 +52,15 @@ export function ProfilePage() {
         if (!active) return;
         setProfile(loadedProfile);
         setPosts(profilePosts);
+        if (loadedProfile.id !== user?.id) {
+          socialApi.listFavorites()
+            .then(({ users: favs }) => {
+              if (active) setIsFavorite(favs.some((u) => u.id === loadedProfile.id));
+            })
+            .catch(() => undefined);
+        } else {
+          setIsFavorite(false);
+        }
         setSavedPosts([]);
         setSavedLoaded(false);
         setRepostedPosts([]);
@@ -228,6 +238,20 @@ export function ProfilePage() {
     }
   }
 
+  async function toggleFavorite() {
+    if (!profile) return;
+    const next = !isFavorite;
+    setIsFavorite(next);
+    try {
+      const res = next
+        ? await socialApi.addFavorite(profile.id)
+        : await socialApi.removeFavorite(profile.id);
+      setIsFavorite(res.favorite);
+    } catch {
+      setIsFavorite(!next);
+    }
+  }
+
   if (loading) return <div className="grid min-h-[50vh] place-items-center text-sm text-muted">Loading profile…</div>;
   if (error && !profile) return <div role="alert" className="mx-auto max-w-xl p-8 text-center text-sm text-red-500">{error}</div>;
   if (!profile) return null;
@@ -285,6 +309,16 @@ export function ProfilePage() {
               <>
                 <button onClick={() => void toggleFollow()} disabled={followBusy} aria-pressed={profile.is_following || profile.follow_requested} className={`h-11 flex-1 rounded-2xl text-sm font-extrabold transition disabled:opacity-60 ${profile.is_following || profile.follow_requested ? "border border-primary/25 bg-primary/10 text-secondary hover:bg-primary/15" : "bg-gradient-to-r from-primary to-secondary text-white shadow-[0_8px_24px_rgba(118,87,245,0.2)] hover:brightness-110"}`}>{followBusy ? "Please wait…" : profile.is_following ? "Following" : profile.follow_requested ? "Requested" : "Follow"}</button>
                 {profile.is_following && <Link to={`/messages?userId=${profile.id}`} className="flex h-11 flex-1 items-center justify-center gap-2 rounded-2xl border border-line/[0.10] bg-canvas/60 text-sm font-bold transition hover:border-primary/30 hover:bg-primary/[0.08]"><MessageCircle size={16} /> Message</Link>}
+                <button
+                  type="button"
+                  onClick={() => void toggleFavorite()}
+                  aria-pressed={isFavorite}
+                  aria-label={isFavorite ? "Remove from Favorites" : "Add to Favorites"}
+                  title={isFavorite ? "In Favorites feed" : "Add to Favorites feed"}
+                  className={`grid h-11 w-11 shrink-0 place-items-center rounded-2xl border transition ${isFavorite ? "border-amber-400/60 bg-amber-500/15 text-amber-400" : "border-line/[0.10] bg-canvas/60 text-muted hover:text-amber-400"}`}
+                >
+                  <Star size={18} fill={isFavorite ? "currentColor" : "none"} />
+                </button>
               </>
             )}
           </div>

@@ -298,6 +298,7 @@ class ProfileUpdate(BaseModel):
 
 class CommentCreate(BaseModel):
     body: str = Field(min_length=1, max_length=1000)
+    parent_id: int | None = Field(default=None, gt=0)
 
     @field_validator("body")
     @classmethod
@@ -620,6 +621,29 @@ def _initialize_database(database_path: str) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_message_reactions_msg
                 ON message_reactions(message_id);
+            CREATE TABLE IF NOT EXISTS post_media (
+                post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                media_id TEXT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (post_id, media_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_post_media_post
+                ON post_media(post_id, position ASC);
+            CREATE TABLE IF NOT EXISTS hidden_posts (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                hidden_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, post_id)
+            );
+            CREATE TABLE IF NOT EXISTS user_favorites (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                favorite_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, favorite_user_id),
+                CHECK (user_id <> favorite_user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_favorites_user
+                ON user_favorites(user_id);
             CREATE TABLE IF NOT EXISTS comments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
@@ -839,6 +863,10 @@ def _initialize_database(database_path: str) -> None:
         if is_postgres:
             connection.execute("ALTER TABLE posts ADD COLUMN IF NOT EXISTS archived_at INTEGER")
             connection.execute("ALTER TABLE posts ADD COLUMN IF NOT EXISTS pinned_at INTEGER")
+            connection.execute("ALTER TABLE posts ADD COLUMN IF NOT EXISTS location TEXT NOT NULL DEFAULT ''")
+            connection.execute("ALTER TABLE posts ADD COLUMN IF NOT EXISTS music_title TEXT NOT NULL DEFAULT ''")
+            connection.execute("ALTER TABLE posts ADD COLUMN IF NOT EXISTS tagged_users TEXT NOT NULL DEFAULT ''")
+            connection.execute("ALTER TABLE comments ADD COLUMN IF NOT EXISTS parent_id INTEGER")
             connection.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_id INTEGER")
             connection.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at INTEGER")
             connection.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at INTEGER")
@@ -848,6 +876,15 @@ def _initialize_database(database_path: str) -> None:
                 connection.execute("ALTER TABLE posts ADD COLUMN archived_at INTEGER")
             if "pinned_at" not in post_cols:
                 connection.execute("ALTER TABLE posts ADD COLUMN pinned_at INTEGER")
+            if "location" not in post_cols:
+                connection.execute("ALTER TABLE posts ADD COLUMN location TEXT NOT NULL DEFAULT ''")
+            if "music_title" not in post_cols:
+                connection.execute("ALTER TABLE posts ADD COLUMN music_title TEXT NOT NULL DEFAULT ''")
+            if "tagged_users" not in post_cols:
+                connection.execute("ALTER TABLE posts ADD COLUMN tagged_users TEXT NOT NULL DEFAULT ''")
+            comment_cols = {row["name"] for row in connection.execute("PRAGMA table_info(comments)").fetchall()}
+            if "parent_id" not in comment_cols:
+                connection.execute("ALTER TABLE comments ADD COLUMN parent_id INTEGER")
             msg_cols = {row["name"] for row in connection.execute("PRAGMA table_info(messages)").fetchall()}
             if "reply_to_id" not in msg_cols:
                 connection.execute("ALTER TABLE messages ADD COLUMN reply_to_id INTEGER")
@@ -2654,6 +2691,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             connection.commit()
         return {"comment": comment}
 
+    @app.get("/api/me/favorites")
+    def list_favorites(user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT u.id, u.username, u.full_name, u.is_verified, pr.avatar_media_id
+                FROM user_favorites uf
+                JOIN users u ON u.id = uf.favorite_user_id
+                LEFT JOIN profiles pr ON pr.user_id = u.id
+                WHERE uf.user_id = ?
+                  AND u.deactivated_at IS NULL
+                  AND u.deletion_requested_at IS NULL
+                ORDER BY uf.created_at DESC
+                """,
+                (user["id"],),
+            ).fetchall()
+        return {
+            "users": [
+                {
+                    "id": row["id"],
+                    "username": row["username"],
+                    "full_name": row["full_name"],
+                    "is_verified": bool(row["is_verified"]),
+                    "avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
+                    "is_online": False,
+                }
+                for row in rows
+            ]
+        }
+
+    @app.post("/api/users/{target_user_id}/favorite")
+    def add_favorite(target_user_id: int, user: dict = Depends(current_user)):
+        if target_user_id == user["id"]:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Cannot favorite yourself")
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO user_favorites(user_id, favorite_user_id, created_at) VALUES (?, ?, ?)",
+                (user["id"], target_user_id, now),
+            )
+            connection.commit()
+        return {"favorite": True}
+
+    @app.delete("/api/users/{target_user_id}/favorite")
+    def remove_favorite(target_user_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                "DELETE FROM user_favorites WHERE user_id = ? AND favorite_user_id = ?",
+                (user["id"], target_user_id),
+            )
+            connection.commit()
+        return {"favorite": False}
+
     @app.get("/api/posts")
     def list_posts(
         kind: str | None = Query(default=None),
@@ -2662,6 +2752,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         before_id: int | None = Query(default=None, gt=0),
         q: str | None = Query(default=None, max_length=100),
         following_only: bool = Query(default=False),
+        favorites_only: bool = Query(default=False),
         limit: int = Query(default=30, ge=1, le=50),
         user: dict = Depends(current_user),
     ):
@@ -2670,10 +2761,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         filters: list[str] = [
             "u.deactivated_at IS NULL AND u.deletion_requested_at IS NULL",
             "p.archived_at IS NULL",
+            "NOT EXISTS(SELECT 1 FROM hidden_posts hp WHERE hp.user_id = ? AND hp.post_id = p.id)",
             "(p.author_id = ? OR u.is_private = 0 OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = p.author_id))",
             "NOT EXISTS(SELECT 1 FROM user_blocks b WHERE (b.blocker_id = ? AND b.blocked_id = p.author_id) OR (b.blocker_id = p.author_id AND b.blocked_id = ?))",
         ]
-        parameters: list[object] = [user["id"], user["id"], user["id"], user["id"]]
+        parameters: list[object] = [user["id"], user["id"], user["id"], user["id"], user["id"]]
         if author_id is not None:
             filters.append("p.author_id = ?")
             parameters.append(author_id)
@@ -2691,6 +2783,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "(p.author_id = ? OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = p.author_id))"
             )
             parameters.extend([user["id"], user["id"]])
+        if favorites_only:
+            filters.append(
+                "EXISTS(SELECT 1 FROM user_favorites uf WHERE uf.user_id = ? AND uf.favorite_user_id = p.author_id)"
+            )
+            parameters.append(user["id"])
         search_term = (q or "").strip()
         if search_term:
             filters.append("LOWER(p.caption) LIKE LOWER(?)")
@@ -2708,7 +2805,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        u.full_name AS author_name, u.is_verified AS author_is_verified,
                        p.media_id, ma.content_type AS media_type,
                        pr.avatar_media_id, p.kind, p.caption, p.created_at,
-                       p.pinned_at, p.archived_at,
+                       p.pinned_at, p.archived_at, p.location, p.music_title, p.tagged_users,
                        (SELECT COUNT(*) FROM post_likes pl
                         JOIN users liker ON liker.id = pl.user_id
                         WHERE pl.post_id = p.id
@@ -2752,6 +2849,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchall()
         has_more = len(rows) > limit
         rows = rows[:limit]
+        carousel_by_post: dict[int, list[dict[str, str]]] = {}
+        post_ids = [row["id"] for row in rows]
+        if post_ids:
+            with _database_connection(config.database_path) as connection:
+                placeholders = ",".join("?" for _ in post_ids)
+                pm_rows = connection.execute(
+                    f"""
+                    SELECT pm.post_id, pm.media_id, ma.content_type
+                    FROM post_media pm
+                    JOIN media_assets ma ON ma.id = pm.media_id
+                    WHERE pm.post_id IN ({placeholders})
+                    ORDER BY pm.post_id, pm.position ASC
+                    """,
+                    tuple(post_ids),
+                ).fetchall()
+            for pm in pm_rows:
+                carousel_by_post.setdefault(pm["post_id"], []).append(
+                    {"url": f"/api/media/{pm['media_id']}", "type": pm["content_type"]}
+                )
         return {
             "posts": [
                 {
@@ -2763,8 +2879,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "author_avatar_url": f"/api/media/{row['avatar_media_id']}" if row["avatar_media_id"] else None,
                     "media_url": f"/api/media/{row['media_id']}" if row["media_id"] else None,
                     "media_type": row["media_type"],
+                    "media_items": carousel_by_post.get(row["id"]) or (
+                        [{"url": f"/api/media/{row['media_id']}", "type": row["media_type"]}]
+                        if row["media_id"] and row["media_type"]
+                        else []
+                    ),
                     "kind": row["kind"],
                     "caption": row["caption"],
+                    "location": row["location"] or "",
+                    "music_title": row["music_title"] or "",
+                    "tagged_users": [t.strip() for t in (row["tagged_users"] or "").split(",") if t.strip()],
                     "created_at": row["created_at"],
                     "pinned": row["pinned_at"] is not None,
                     "archived": row["archived_at"] is not None,
@@ -3084,13 +3208,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def create_post(
         caption: str = Form(default="", max_length=2200),
         kind: str = Form(default="post"),
+        location: str = Form(default="", max_length=100),
+        music_title: str = Form(default="", max_length=100),
+        tagged_users: str = Form(default="", max_length=300),
         file: UploadFile | None = File(default=None),
+        files: list[UploadFile] = File(default=[]),
         user: dict = Depends(current_user),
     ):
         caption = caption.strip()
+        location = " ".join(location.split())[:100]
+        music_title = " ".join(music_title.split())[:100]
+        tag_list = []
+        for raw in tagged_users.split(","):
+            cleaned = raw.strip().lstrip("@").lower()
+            if cleaned and USERNAME_PATTERN.fullmatch(cleaned) and cleaned not in tag_list:
+                tag_list.append(cleaned)
+        tag_list = tag_list[:10]
+        tagged_csv = ",".join(tag_list)
+
+        upload_list = [u for u in ([file] if file is not None else []) + list(files) if u is not None]
+        if len(upload_list) > 10:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Maximum 10 media items per post")
         if kind not in {"post", "reel"}:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid post type")
-        if kind == "reel" and file is None:
+        if kind == "reel" and not upload_list:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="A video file is required for a reel")
 
         now = int(time.time())
@@ -3103,31 +3244,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not allowed:
             raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many posts. Try again later.")
 
-        stored_media: tuple[str, str, int, Path] | None = None
+        stored_list: list[tuple[str, str, int, Path, str]] = []
         committed = False
         try:
-            if file is not None:
-                stored_media = await _store_media(file, config)
-                content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
-                if kind == "reel" and not content_type.startswith("video/"):
+            for item in upload_list:
+                ct = (item.content_type or "").split(";", 1)[0].strip().lower()
+                if kind == "reel" and not ct.startswith("video/"):
                     raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Reels must be videos")
+                stored = await _store_media(item, config)
+                stored_list.append((*stored, ct))
 
             with _database_connection(config.database_path) as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                media_id = stored_media[0] if stored_media else None
-                if stored_media:
+                primary_media_id = stored_list[0][0] if stored_list else None
+                for stored in stored_list:
                     connection.execute(
                         """
                         INSERT INTO media_assets(id, owner_id, storage_name, content_type, byte_size, created_at)
                         VALUES (?, ?, ?, ?, ?, ?)
                         """,
-                        (stored_media[0], user["id"], stored_media[1], content_type, stored_media[2], now),
+                        (stored[0], user["id"], stored[1], stored[4], stored[2], now),
                     )
                 cursor = connection.execute(
-                    "INSERT INTO posts(author_id, media_id, kind, caption, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
-                    (user["id"], media_id, kind, caption, now),
+                    """
+                    INSERT INTO posts(author_id, media_id, kind, caption, location, music_title, tagged_users, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+                    """,
+                    (user["id"], primary_media_id, kind, caption, location, music_title, tagged_csv, now),
                 )
                 post_id = cursor.fetchone()["id"]
+                for idx, stored in enumerate(stored_list):
+                    connection.execute(
+                        "INSERT INTO post_media(post_id, media_id, position) VALUES (?, ?, ?)",
+                        (post_id, stored[0], idx),
+                    )
                 profile = connection.execute(
                     "SELECT avatar_media_id FROM profiles WHERE user_id = ?", (user["id"],)
                 ).fetchone()
@@ -3139,28 +3289,61 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "author_id": user["id"],
                     "author_username": user["username"],
                     "author_name": user["full_name"],
+                    "author_is_verified": bool(user.get("is_verified", False)),
                     "author_avatar_url": (
                         f"/api/media/{profile['avatar_media_id']}"
                         if profile and profile["avatar_media_id"]
                         else None
                     ),
-                    "media_url": f"/api/media/{media_id}" if media_id else None,
-                    "media_type": content_type if stored_media else None,
+                    "media_url": f"/api/media/{primary_media_id}" if primary_media_id else None,
+                    "media_type": stored_list[0][4] if stored_list else None,
+                    "media_items": [
+                        {"url": f"/api/media/{s[0]}", "type": s[4]} for s in stored_list
+                    ],
                     "kind": kind,
                     "caption": caption,
+                    "location": location,
+                    "music_title": music_title,
+                    "tagged_users": tag_list,
                     "created_at": now,
+                    "pinned": False,
+                    "archived": False,
                     "like_count": 0,
                     "comment_count": 0,
                     "view_count": 0,
+                    "repost_count": 0,
                     "liked_by_me": False,
                     "saved_by_me": False,
+                    "reposted_by_me": False,
                 }
             }
         finally:
-            if stored_media and not committed:
-                _delete_stored_media(config, stored_media[1])
-            if file is not None:
-                await file.close()
+            if not committed:
+                for stored in stored_list:
+                    _delete_stored_media(config, stored[1])
+            for item in upload_list:
+                await item.close()
+
+    @app.post("/api/posts/{post_id}/hide")
+    def hide_post(post_id: int, user: dict = Depends(current_user)):
+        now = int(time.time())
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO hidden_posts(user_id, post_id, hidden_at) VALUES (?, ?, ?)",
+                (user["id"], post_id, now),
+            )
+            connection.commit()
+        return {"hidden": True}
+
+    @app.delete("/api/posts/{post_id}/hide")
+    def unhide_post(post_id: int, user: dict = Depends(current_user)):
+        with _database_connection(config.database_path) as connection:
+            connection.execute(
+                "DELETE FROM hidden_posts WHERE user_id = ? AND post_id = ?",
+                (user["id"], post_id),
+            )
+            connection.commit()
+        return {"hidden": False}
 
     @app.patch("/api/posts/{post_id}")
     def update_post_caption(post_id: int, payload: PostCaptionUpdate, user: dict = Depends(current_user)):
@@ -3436,7 +3619,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             _require_profile_content(connection, post["author_id"], user["id"])
             rows = connection.execute(
                 """
-                SELECT c.id, c.post_id, c.author_id, u.username AS author_username,
+                SELECT c.id, c.post_id, c.parent_id, c.author_id, u.username AS author_username,
                        u.full_name AS author_name, pr.avatar_media_id, c.body, c.created_at,
                        (SELECT COUNT(*) FROM comment_likes cl
                         JOIN users liker ON liker.id = cl.user_id
@@ -3467,6 +3650,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {
                     "id": row["id"],
                     "post_id": row["post_id"],
+                    "parent_id": row["parent_id"],
                     "author_id": row["author_id"],
                     "author_username": row["author_username"],
                     "author_name": row["author_name"],
@@ -3504,9 +3688,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ):
                 connection.commit()
                 raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Comment rate limit reached")
+            parent_id = None
+            if payload.parent_id is not None:
+                parent_row = connection.execute(
+                    "SELECT id FROM comments WHERE id = ? AND post_id = ?",
+                    (payload.parent_id, post_id),
+                ).fetchone()
+                if parent_row is not None:
+                    parent_id = parent_row["id"]
             cursor = connection.execute(
-                "INSERT INTO comments(post_id, author_id, body, created_at) VALUES (?, ?, ?, ?) RETURNING id",
-                (post_id, user["id"], payload.body, now),
+                "INSERT INTO comments(post_id, parent_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
+                (post_id, parent_id, user["id"], payload.body, now),
             )
             should_notify = _create_notification(
                 connection, post["author_id"], user["id"], "comment", now, post_id
@@ -3517,6 +3709,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             comment = {
                 "id": cursor.fetchone()["id"],
                 "post_id": post_id,
+                "parent_id": parent_id,
                 "author_id": user["id"],
                 "author_username": user["username"],
                 "author_name": user["full_name"],

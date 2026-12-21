@@ -1,5 +1,10 @@
 import { apiRequestUrl, fetchApiRequest, parseApiResponse } from "@/utils/apiUrl";
 
+export type PostMediaItem = {
+  url: string;
+  type: string;
+};
+
 export type SocialPost = {
   id: number;
   author_id: number;
@@ -8,8 +13,12 @@ export type SocialPost = {
   author_avatar_url: string | null;
   media_url: string | null;
   media_type: string | null;
+  media_items?: PostMediaItem[];
   kind: "post" | "reel";
   caption: string;
+  location?: string;
+  music_title?: string;
+  tagged_users?: string[];
   created_at: number;
   like_count: number;
   comment_count: number;
@@ -51,6 +60,7 @@ export type SocialProfile = SocialUser & {
 export type PostComment = {
   id: number;
   post_id: number;
+  parent_id?: number | null;
   author_id: number;
   author_username: string;
   author_name: string;
@@ -228,7 +238,7 @@ export const socialApi = {
     postId?: number,
     beforeId?: number,
     limit?: number,
-    options?: { q?: string; followingOnly?: boolean },
+    options?: { q?: string; followingOnly?: boolean; favoritesOnly?: boolean },
   ) => {
     const query = new URLSearchParams();
     if (kind) query.set("kind", kind);
@@ -238,9 +248,19 @@ export const socialApi = {
     if (limit) query.set("limit", String(limit));
     if (options?.q) query.set("q", options.q);
     if (options?.followingOnly) query.set("following_only", "true");
+    if (options?.favoritesOnly) query.set("favorites_only", "true");
     const suffix = query.size ? `?${query.toString()}` : "";
     return request<{ posts: SocialPost[]; has_more?: boolean }>(`/posts${suffix}`);
   },
+  listFavorites: () => request<{ users: SocialUser[] }>("/me/favorites"),
+  addFavorite: (userId: number) =>
+    request<{ favorite: boolean }>(`/users/${userId}/favorite`, { method: "POST" }),
+  removeFavorite: (userId: number) =>
+    request<{ favorite: boolean }>(`/users/${userId}/favorite`, { method: "DELETE" }),
+  hidePost: (postId: number) =>
+    request<{ hidden: boolean }>(`/posts/${postId}/hide`, { method: "POST" }),
+  unhidePost: (postId: number) =>
+    request<{ hidden: boolean }>(`/posts/${postId}/hide`, { method: "DELETE" }),
   updatePostCaption: (postId: number, caption: string) =>
     request<{ id: number; caption: string }>(`/posts/${postId}`, {
       method: "PATCH",
@@ -269,11 +289,26 @@ export const socialApi = {
     request<{ users: SocialUser[] }>(`/posts/${postId}/likes`),
   recordPostView: (postId: number) =>
     request<{ view_count: number }>(`/posts/${postId}/view`, { method: "POST" }),
-  createPost: (input: { caption: string; kind: "post" | "reel"; file?: File }) => {
+  createPost: (input: {
+    caption: string;
+    kind: "post" | "reel";
+    file?: File;
+    files?: File[];
+    location?: string;
+    musicTitle?: string;
+    taggedUsers?: string;
+  }) => {
     const body = new FormData();
     body.set("caption", input.caption);
     body.set("kind", input.kind);
-    if (input.file) body.set("file", input.file);
+    if (input.location) body.set("location", input.location);
+    if (input.musicTitle) body.set("music_title", input.musicTitle);
+    if (input.taggedUsers) body.set("tagged_users", input.taggedUsers);
+    if (input.files && input.files.length > 0) {
+      input.files.forEach((f) => body.append("files", f));
+    } else if (input.file) {
+      body.set("file", input.file);
+    }
     return request<{ post: SocialPost }>("/posts", { method: "POST", body });
   },
   listMessageUsers: () => request<{ users: MessageUser[] }>("/messages/users"),
@@ -386,11 +421,11 @@ export const socialApi = {
     request<{ saved: boolean }>(`/posts/${postId}/save`, { method: "DELETE" }),
   listComments: (postId: number) =>
     request<{ comments: PostComment[] }>(`/posts/${postId}/comments`),
-  addComment: (postId: number, body: string) =>
+  addComment: (postId: number, body: string, parentId?: number) =>
     request<{ comment: PostComment }>(`/posts/${postId}/comments`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ body }),
+      body: JSON.stringify({ body, ...(parentId ? { parent_id: parentId } : {}) }),
     }),
   deleteComment: (commentId: number) =>
     request<{ deleted: boolean }>(`/comments/${commentId}`, { method: "DELETE" }),

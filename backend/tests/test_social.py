@@ -1334,6 +1334,52 @@ class SocialApiTests(unittest.TestCase):
         self.assertIsNotNone(thread[0]["edited_at"])
         self.assertEqual(thread[0]["reactions"][0]["emoji"], "❤️")
 
+    def test_carousel_location_music_tags_comment_replies_hide_and_favorites(self):
+        author = self.register(self.first, "caro@gmail.com", "Caro Author")
+        viewer = self.register(self.second, "favviewer@gmail.com", "Fav Viewer")
+
+        # Multi-media carousel post with location, music & tagged users
+        created = self.first.post(
+            "/api/posts",
+            data={
+                "kind": "post",
+                "caption": "Trip dump! #goa",
+                "location": "Goa, India",
+                "music_title": "Sunset Beats",
+                "tagged_users": f"@{viewer['username']}, invalid!, @{viewer['username']}",
+            },
+            files=[
+                ("files", self.png_upload()),
+                ("files", self.png_upload()),
+            ],
+        )
+        self.assertEqual(created.status_code, 201)
+        post = created.json()["post"]
+        self.assertEqual(len(post["media_items"]), 2)
+        self.assertEqual(post["location"], "Goa, India")
+        self.assertEqual(post["music_title"], "Sunset Beats")
+        self.assertEqual(post["tagged_users"], [viewer["username"]])
+
+        # Comment reply threading
+        parent = self.second.post(f"/api/posts/{post['id']}/comments", json={"body": "Looks amazing!"}).json()["comment"]
+        reply = self.first.post(
+            f"/api/posts/{post['id']}/comments",
+            json={"body": "Thanks so much!", "parent_id": parent["id"]},
+        ).json()["comment"]
+        self.assertEqual(reply["parent_id"], parent["id"])
+
+        # Favorites feed filter
+        self.assertEqual(self.second.get("/api/posts?favorites_only=true").json()["posts"], [])
+        self.assertEqual(self.second.post(f"/api/users/{author['id']}/favorite").status_code, 200)
+        self.assertEqual([p["id"] for p in self.second.get("/api/posts?favorites_only=true").json()["posts"]], [post["id"]])
+        self.assertEqual(self.second.delete(f"/api/users/{author['id']}/favorite").status_code, 200)
+
+        # Hide post / undo
+        self.assertEqual(self.second.post(f"/api/posts/{post['id']}/hide").status_code, 200)
+        self.assertEqual(self.second.get("/api/posts").json()["posts"], [])
+        self.assertEqual(self.second.delete(f"/api/posts/{post['id']}/hide").status_code, 200)
+        self.assertEqual([p["id"] for p in self.second.get("/api/posts").json()["posts"]], [post["id"]])
+
 
 if __name__ == "__main__":
     unittest.main()

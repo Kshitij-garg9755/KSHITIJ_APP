@@ -7,7 +7,9 @@ import {
   Heart,
   Link2,
   LoaderCircle,
+  MapPin,
   MessageCircle,
+  Music,
   Pause,
   Play,
   RefreshCw,
@@ -774,6 +776,22 @@ export function ReelsPage() {
                     <p className="line-clamp-3 text-[13px] leading-5 text-white/95 drop-shadow">
                       <CaptionText text={reel.caption} dark />
                     </p>
+                  )}
+                  {(reel.music_title || reel.location) && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {reel.music_title && (
+                        <span className="inline-flex max-w-[200px] items-center gap-1 truncate rounded-full bg-black/45 px-2.5 py-0.5 text-[10px] font-bold text-white/90 backdrop-blur-md">
+                          <Music size={10} className="shrink-0 text-fuchsia-300" />
+                          <span className="truncate">{reel.music_title}</span>
+                        </span>
+                      )}
+                      {reel.location && (
+                        <span className="inline-flex max-w-[160px] items-center gap-1 truncate rounded-full bg-black/45 px-2.5 py-0.5 text-[10px] font-bold text-white/90 backdrop-blur-md">
+                          <MapPin size={10} className="shrink-0 text-sky-300" />
+                          <span className="truncate">{reel.location}</span>
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
 
